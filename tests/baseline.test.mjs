@@ -365,3 +365,57 @@ test("an unusable main config refuses the audit in JSON", (t) => {
   assert.equal(a.json.verdict, "violations");
   assert.match(a.json.error, /config/);
 });
+
+test("19b: a config case variant staged in the index is forbidden", (t) => {
+  const h = setup(t);
+  const sha = execFileSync("git", ["-C", h.wt, "hash-object", "-w", "--stdin"],
+    { input: '{"routing":{"security_routed":[]}}\n', encoding: "utf8" }).trim();
+  h.git("update-index", "--add", "--cacheinfo", `100644,${sha},.lanes/CONFIG.json`);
+  const a = h.audit();
+  assert.equal(a.status, 2, a.stdout + a.stderr);
+  assert.deepEqual(a.json.forbidden.map((f) => [f.path, f.list]), [[".lanes/CONFIG.json", "enforcement_config"]]);
+  assert.ok(!a.json.allowlisted.includes(".lanes/CONFIG.json"));
+});
+
+// The delegate swaps the worktree's .git file for a repository of its own
+// (a copy of main's, so the base commit resolves).
+function detach(h) {
+  fs.rmSync(path.join(h.wt, ".git"));
+  fs.cpSync(path.join(h.main, ".git"), path.join(h.wt, ".git"),
+    { recursive: true, filter: (src) => path.basename(src) !== "worktrees" });
+}
+
+const plantRecord = (h) => {
+  fs.mkdirSync(path.join(h.wt, ".lanes", "state"), { recursive: true });
+  h.write(".lanes/state/T2.json", JSON.stringify({ ...h.record(), root: "." }));
+};
+
+const detached = /no longer a worktree of this repo/;
+
+test("17d: audit from main refuses a worktree whose .git was replaced", (t) => {
+  const h = setup(t);
+  detach(h);
+  const a = h.audit(h.main);
+  assert.equal(a.status, 2, a.stdout + a.stderr);
+  assert.match(a.json.error, detached);
+});
+
+test("17e: audit from inside a detached worktree ignores its planted record", (t) => {
+  const h = setup(t);
+  detach(h);
+  plantRecord(h);
+  for (const cwd of [h.wt, path.join(h.wt, "src")]) {
+    const a = h.audit(cwd);
+    assert.equal(a.status, 2, a.stdout + a.stderr);
+    assert.match(a.json.error, detached);
+  }
+});
+
+test("17f: gate from inside a detached worktree is refused", (t) => {
+  const h = setup(t);
+  detach(h);
+  plantRecord(h);
+  const g = h.gate();
+  refuses(g, "baseline_root");
+  assert.match(g.json.reason, detached);
+});

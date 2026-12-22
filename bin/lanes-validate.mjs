@@ -557,6 +557,22 @@ function isOwnWorktree(root, taskId) {
   return treePathKey(treeRootRel(root)) === treePathKey(`.lanes/worktrees/${taskId}`);
 }
 
+// A tree at <main>/.lanes/worktrees/<name> must still resolve to <main>. A
+// replaced .git would make the delegate's own tree stand in for main's
+// config, spec and records, so <main> comes from the tree's path, not from
+// git. Assumes the cwd is `root` (design §4).
+function assertStillWorktree(root) {
+  const real = fs.realpathSync.native(root);
+  const parent = path.dirname(real);
+  if (treePathKey(path.basename(parent)) !== "worktrees"
+      || treePathKey(path.basename(path.dirname(parent))) !== ".lanes") return;
+  const main = path.dirname(path.dirname(parent));
+  if (treePathKey(fs.realpathSync.native(mainRepoRoot())) !== treePathKey(main)) {
+    throw new Error(`the tree ${real} is no longer a worktree of this repo (${main}) — `
+      + `its .git leads elsewhere; recreate the worktree`);
+  }
+}
+
 // False when the tree's config is missing, not a regular file, or differs.
 function treeConfigMatches(root, sha) {
   const p = path.join(root, ".lanes", "config.json");
@@ -594,19 +610,15 @@ function enterBaselineRoot(state) {
     throw new Error(`the recorded tree ${root} is missing or is no longer its own git worktree — `
       + `the task cannot be audited`);
   }
+  assertStillWorktree(root);
   return root;
 }
 
-// The paths a task's own worktree may carry that are not its work.
+// The paths a task's own worktree may carry that are not its work. Compare
+// them exactly and case-sensitively: matchAny reads * and ? as globs,
+// ignores case, and matches everything beneath a literal.
 function ownAllowlist(state) {
   return [state.spec_path, ".lanes/config.json", ...state.fix_rounds.map((r) => r.path)];
-}
-
-// Membership for exact file paths. Not matchAny: it reads * and ? as
-// globs, ignores case, and matches everything beneath a literal.
-function isListedPath(list, p) {
-  const key = treePathKey(p);
-  return list.some((q) => treePathKey(q) === key);
 }
 
 function submodulePaths() {
@@ -648,6 +660,7 @@ function runGate(specPathArg) {
   const root = git("rev-parse", "--show-toplevel");
   process.chdir(root);
   const rootReal = normalizePath(fs.realpathSync(root)).toLowerCase();
+  try { assertStillWorktree(root); } catch (err) { gateFail("baseline_root", String(err.message || err)); }
 
   let config;
   try { config = loadConfig(mainRepoRoot()); } catch (err) { gateFail("config", String(err.message || err)); }
@@ -716,7 +729,7 @@ function runGate(specPathArg) {
   const uncommitted = statusPathsZ(gitz("status", "--porcelain", "-z", "--untracked-files=all"));
   if (!(own && baseline)) {
     const allowed = own
-      ? (p) => isListedPath([specPath, ".lanes/config.json"], p)
+      ? (p) => [specPath, ".lanes/config.json"].includes(p)
       : (p) => matchAny([".lanes", config.pipeline.tasks_dir, config.pipeline.plans_dir, config.pipeline.ledger], p);
     const dirty = uncommitted.filter((p) => !allowed(p));
     if (dirty.length) {
@@ -770,7 +783,7 @@ function runGate(specPathArg) {
     fs.mkdirSync(path.dirname(statePath), { recursive: true });
     fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + "\n", { flag: "wx" });
   }
-  const carried = own ? uncommitted.filter((p) => !isListedPath(ownAllowlist(state), p)).sort() : [];
+  const carried = own ? uncommitted.filter((p) => !ownAllowlist(state).includes(p)).sort() : [];
   console.log(JSON.stringify({ ok: true, task: spec.taskId, base_sha: state.base_sha, state_path: statePath,
     regate: Boolean(baseline), fix_round: 0, carried }));
 }
@@ -827,13 +840,18 @@ function buildAuditReport(state, config) {
   // Config runs before the allowlist and overrides Touch.
   if (treeConfigTampered(state, root)) {
     report.forbidden.push({ path: CONFIG_PATH, list: "enforcement_config", pattern: CONFIG_PATH });
-    for (const p of changed) if (isListedPath([CONFIG_PATH], p)) changed.delete(p);
+    changed.delete(CONFIG_PATH);
   }
 
   const allowed = isOwnWorktree(root, state.task)
-    ? (p) => isListedPath(ownAllowlist(state), p)
+    ? (p) => ownAllowlist(state).includes(p)
     : (p) => matchAny([".lanes", config.pipeline.tasks_dir, config.pipeline.plans_dir, config.pipeline.ledger], p);
   for (const p of [...changed].sort()) {
+    // A case variant overwrites the real config on Windows and macOS (§6.2).
+    if (p !== CONFIG_PATH && p.toLowerCase() === CONFIG_PATH) {
+      report.forbidden.push({ path: p, list: "enforcement_config", pattern: CONFIG_PATH });
+      continue;
+    }
     // Deny beats allow (§6.7): forbidden wins even over the pipeline allowlist.
     const secHit = matchAny(config.routing.security_routed, p);
     const dntHit = secHit ? null : matchAny(config.routing.do_not_touch, p);
@@ -864,6 +882,11 @@ function runAudit(taskIdArg) {
 
   let report;
   try {
+    // Before any record is read: called from inside a detached tree, the
+    // record found would be the delegate's.
+    const here = git("rev-parse", "--show-toplevel");
+    process.chdir(here);
+    assertStillWorktree(here);
     const state = readBaseline(taskIdArg);
     if (!state) refuse(`no baseline state at ${statePathFor(taskIdArg)} — was this task dispatched through the gate?`);
     enterBaselineRoot(state);
