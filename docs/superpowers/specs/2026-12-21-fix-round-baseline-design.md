@@ -69,7 +69,15 @@ A tree at `<main>/.lanes/worktrees/<name>` must also still belong to the
 repository at `<main>`. If its `.git` has been replaced so that it resolves to
 another repository, gate (`baseline_root`) and audit both refuse, whether they
 are called from main or from inside that tree. Otherwise the delegate's own
-tree would stand in for main's config, spec and records.
+tree would stand in for main's config, spec and records. The expected tree is
+derived from the caller's real working directory, because a replaced `.git` can
+misreport its own top level through `core.worktree`.
+
+In a task's own worktree, HEAD must also be on `lanes/<task-id>`, because that
+branch is what gets merged. A delegate could otherwise commit there, detach
+HEAD back to `base_sha`, and hide the commit. The gate refuses as `head_moved`.
+The audit sets `branch_changed: true` (a violation), and its
+`commits_past_base` covers both HEAD and that branch.
 
 ### 4.1 First gate (no record)
 
