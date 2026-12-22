@@ -943,3 +943,62 @@ test("a link planted before a repeat gate of a Revert is refused", (t) => {
   refuses(h.gate("docs/tasks/T2.fix-1.md"), "security_gate");
   assert.equal(h.recordText(), before);
 });
+
+test("28: create clears a stale record and the next gate uses the new base", (t) => {
+  const h = setup(t);
+  const old = h.record().base_sha;
+  passes(validate(h.main, "worktree", "remove", "--task", "T2", "--force"));
+  assert.equal(h.record().base_sha, old); // remove keeps it
+  h.write("src/new.js", "x\n", h.main);
+  h.fx.commit("main moves on");
+  passes(validate(h.main, "worktree", "create", "--spec", SPEC));
+  assert.throws(() => h.recordText(), { code: "ENOENT" });
+  passes(h.gate());
+  assert.equal(h.record().base_sha, h.git("rev-parse", "HEAD"));
+  assert.notEqual(h.record().base_sha, old);
+});
+
+test("28b: create clears a corrupt record without reading it", (t) => {
+  const h = setup(t);
+  passes(validate(h.main, "worktree", "remove", "--task", "T2", "--force"));
+  h.write(".lanes/state/T2.json", "{not json", h.main);
+  passes(validate(h.main, "worktree", "create", "--spec", SPEC));
+  passes(h.gate());
+});
+
+test("29: a refused create leaves the record alone", (t) => {
+  const h = setup(t);
+  const before = h.recordText();
+  refuses(validate(h.main, "worktree", "create", "--spec", SPEC), "worktree");
+  assert.equal(h.recordText(), before);
+});
+
+test("29b: a bad --base leaves the record alone", (t) => {
+  const h = setup(t);
+  passes(validate(h.main, "worktree", "remove", "--task", "T2", "--force"));
+  const before = h.recordText();
+  const r = validate(h.main, "worktree", "create", "--spec", SPEC, "--base", "no-such-ref");
+  refuses(r, "worktree");
+  assert.match(r.json.reason, /--base/);
+  assert.equal(h.recordText(), before);
+});
+
+test("29c: create stops when the record cannot be deleted", (t) => {
+  const h = setup(t);
+  passes(validate(h.main, "worktree", "remove", "--task", "T2", "--force"));
+  const state = path.join(h.main, ".lanes", "state", "T2.json");
+  fs.rmSync(state);
+  fs.mkdirSync(state); // a folder is not removed by a file delete
+  const r = validate(h.main, "worktree", "create", "--spec", SPEC);
+  refuses(r, "worktree");
+  assert.match(r.json.reason, /baseline record/);
+  assert.ok(!fs.existsSync(h.wt));
+});
+
+test("30: create refuses a delta spec", (t) => {
+  const h = setup(t, { gate: false });
+  h.write("docs/tasks/T1.fix-1.md", deltaSpec(1).replace("**: T2", "**: T1"), h.main);
+  const r = validate(h.main, "worktree", "create", "--spec", "docs/tasks/T1.fix-1.md");
+  refuses(r, "worktree");
+  assert.match(r.json.reason, /delta/);
+});

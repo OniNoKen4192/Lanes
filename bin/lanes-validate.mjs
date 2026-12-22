@@ -1533,6 +1533,9 @@ function runWorktreeCreate(specPathArg, baseArg) {
   const spec = parseSpec(specBody(fs.readFileSync(specPath, "utf8")));
   if (!spec.taskId) wtFail("spec has no '**Task ID**:' entry in Meta");
   if (!SAFE_ID.test(spec.taskId)) wtFail(idError(spec.taskId));
+  if (isDeltaSpec(spec, specPath)) {
+    wtFail(`${specPath} is a delta spec — only the original spec starts a task`);
+  }
   const taskFile = spec.taskId;
   const branch = `lanes/${taskFile}`;
   const wtPath = `.lanes/worktrees/${taskFile}`;
@@ -1545,6 +1548,14 @@ function runWorktreeCreate(specPathArg, baseArg) {
   }
   ensureExcluded(root);
   const base_sha = resolveBase(baseArg);
+  // A new worktree starts the task over (fix-round design §7): its old
+  // baseline goes, unread, so a record that cannot be read goes too.
+  const statePath = statePathFor(spec.taskId);
+  try {
+    fs.rmSync(statePath, { force: true });
+  } catch (err) {
+    wtFail(`cannot delete the old baseline record ${statePath}: ${err.message}`);
+  }
   git("worktree", "add", wtPath, "-b", branch, base_sha);
   syncIn(specPath, path.join(wtPath, specPath));
   syncIn(path.join(".lanes", "config.json"), path.join(wtPath, ".lanes", "config.json"));
