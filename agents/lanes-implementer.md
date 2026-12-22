@@ -84,12 +84,17 @@ Read the spec and check, in order:
    a denied dispatch is the gate firing; report BLOCKED, do not retry.)
 2. **Acceptance test command exists and is runnable.** Actually run it
    (Bash). Expected outcome: it FAILS (red), because the task isn't done
-   yet — or the spec's first Touch entry is creating the test. When the
-   gate returned `regate: true` and `fix_round: 0`, a command that
-   already passes is not a blocker (earlier work may have finished it);
-   a new delta's must still fail first. If the command errors for
-   environmental reasons (missing dep, wrong path), that's BLOCKED, not a
-   backend problem.
+   yet — or the spec's first Touch entry is creating the test. A command
+   that already passes is not a blocker when the gate returned
+   `regate: true` and `fix_round: 0` (earlier work may have finished it),
+   or when an earlier attempt already did a delta's work. Before relying
+   on that for a delta, look: read `git diff <base_sha>` (`base_sha` is
+   in the gate output) and the untracked files. The fix its Touch asks
+   for must be there, and every `### Revert` path back at `base_sha`
+   (either part may be empty). A delta with any of that still undone is
+   new work and must fail first. If the command errors for environmental
+   reasons (missing dep, wrong path), that's BLOCKED, not a backend
+   problem.
 3. **Touch list is non-empty** and every listed path's parent directory
    exists (Glob). A delta's Touch may be empty only when its
    `### Revert` table is not.

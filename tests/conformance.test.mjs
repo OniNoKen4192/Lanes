@@ -693,3 +693,19 @@ test("fix rounds: a delegate commit is a REJECT", () => {
   assert.match(reviewer, /delegate commit is an automatic\s+REJECT/);
   for (const term of ["enforcement_config", "main_config_changed"]) assert.ok(reviewer.includes(term));
 });
+
+test("fix rounds: a finished delta, Revert included, is not a red-check blocker", () => {
+  for (const f of ["agents/lanes-implementer.md", "agents/lanes-claude-implementer.md"]) {
+    const redCheck = read(f).split("**Acceptance test command exists")[1].split("**Touch list is non-empty**")[0];
+    for (const term of ["### Revert", "base_sha", "untracked"]) {
+      assert.ok(redCheck.includes(term), `${f} red-check should mention ${JSON.stringify(term)}`);
+    }
+  }
+});
+
+test("fix rounds: the reviewer blames the operator only with a worktree", () => {
+  const reviewer = read("agents/lanes-reviewer.md");
+  const [config, spec] = reviewer.split("**`main_config_changed: true`**")[1]
+    .split("**`spec_appendix_modified: true`**")[0].split("**`spec_modified: true`**");
+  for (const item of [config, spec]) assert.match(item, /without\s+a\s+worktree/i);
+});

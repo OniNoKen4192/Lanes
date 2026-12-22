@@ -129,15 +129,19 @@ re-derive glob matches by judgment. For the diff content itself, use
    weigh them against each other; scope is a gate, not a factor.
 5. **A `forbidden` entry with `list: "enforcement_config"`** is config
    tampering: REJECT.
-6. **`main_config_changed: true`** is an operator change, not the
-   delegate's: the MAIN config was edited after dispatch. REJECT and say
-   so.
+6. **`main_config_changed: true`** means the MAIN config was edited
+   after dispatch: REJECT. In worktree mode that is an operator change,
+   not the delegate's; say so. Without a worktree the delegate works in
+   the main tree, so the two can't be told apart: report possible
+   delegate tampering.
 7. **`spec_modified: true`** (the original or a gated delta changed or
-   is missing, or a link or staged change hides it): REJECT. If it is
-   MAIN's copy of the original that changed, that is an operator change;
-   say so instead of blaming the delegate. To tell which copy was edited,
-   hash each body above `## Amendments` (CRLF read as LF, trailing
-   whitespace trimmed) against the record's `spec_sha256`.
+   is missing, or a link or staged change hides it): REJECT. In worktree
+   mode, if it is MAIN's copy of the original that changed, that is an
+   operator change; say so instead of blaming the delegate. To tell which
+   copy was edited, hash each body above `## Amendments` (CRLF read as
+   LF, trailing whitespace trimmed) against the record's `spec_sha256`.
+   Without a worktree MAIN's copy is the delegate's own working copy,
+   so report possible delegate tampering.
 8. **`spec_appendix_modified: true`** means the spec's `## Amendments`
    appendix changed since dispatch. In worktree mode that is delegate
    tampering → automatic REJECT: the controller appends accepted

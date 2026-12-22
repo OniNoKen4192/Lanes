@@ -64,11 +64,14 @@ Read the spec and check, in order:
    (Bash). Expected outcome: it FAILS (red), because the task isn't
    done yet — or the spec's first Touch entry is creating the test. A
    command that already passes is not a blocker when the gate returned
-   `regate: true` and `fix_round: 0`, or when the carried diff already
-   holds the fix a delta asks for: an earlier attempt finished it. A new
-   delta's (its fix not yet in the diff) must still fail first. If the
-   command errors for environmental reasons (missing dep, wrong path),
-   that's BLOCKED, not an implementation problem.
+   `regate: true` and `fix_round: 0`, or when an earlier attempt already
+   did a delta's work: the fix its Touch asks for is in the carried diff
+   (untracked files included), and every `### Revert` path is back at
+   `base_sha` (either part may be empty; a restored or deleted file
+   drops out of `carried`). A delta with any of that still undone is new
+   work and must fail first. If the command errors for environmental
+   reasons (missing dep, wrong path), that's BLOCKED, not an
+   implementation problem.
 3. **Touch list is non-empty** and every listed path's parent
    directory exists (Glob). A delta's Touch may be empty only when its
    `### Revert` table is not.
