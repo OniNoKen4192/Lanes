@@ -43,13 +43,17 @@ immutable-spec amendments all apply to every dispatch exactly as always.
      configured tier) with `backend.failover_tiers` declared
      non-empty takes the Declared failover section below instead of
      parking — then `lanes-reviewer` (spec + implementer report + the
-     SAME worktree path), then act on the verdict:
-     - **APPROVE** → commit the work inside the worktree, merge
-       `lanes/<task-id>` into the working branch, `worktree remove
-       --task <task-id>`, record the merge commit for the run report.
-     - **FIX** → apply the delta spec, re-dispatch implementer and
-       reviewer, up to `automation.max_fix_rounds` rounds total; when
-       the cap is reached, park the task.
+     SAME worktree path). Append any SPEC_UPDATE to MAIN's copy of the
+     original spec only (never the worktree's copy or a delta), then act
+     on the verdict:
+     - **APPROVE** → commit the work inside the worktree, delta files
+       included, then in the main tree, on the working branch,
+       `git merge refs/heads/lanes/<task-id>` (the full ref: a same-named
+       tag would win over the short name), `worktree remove --task
+       <task-id>`, record the merge commit for the run report.
+     - **FIX** → follow FIX rounds below, up to
+       `automation.max_fix_rounds` rounds total; when the cap is
+       reached, park the task.
      - **REJECT** → park the task. A REJECT is always a human decision;
        no automation level changes that.
    - **Ordinary KEEP task** → execute it inline yourself via the normal
@@ -73,6 +77,37 @@ immutable-spec amendments all apply to every dispatch exactly as always.
    tasks parked (each with its reason and, where one exists, its
    worktree path). Append to the pipeline ledger per task as always.
 
+## FIX rounds
+
+The delta's format is "Delta specs (FIX rounds)" in
+`${CLAUDE_PLUGIN_ROOT}/templates/TEMPLATE.md`. On a FIX verdict:
+
+1. **Check the cap.** The reviewer names the delta's file; use the `<n>`
+   it states. If `<n>` exceeds `automation.max_fix_rounds`, park the
+   task and write nothing.
+2. **Write the delta** verbatim to
+   `<worktree>/<tasks_dir>/<task-id>.fix-<n>.md`, with no copy in main.
+   Don't run `attention` on a delta: its Touch is a subset already
+   checked, and `attention` refuses an empty Touch.
+3. **Dispatch** the implementer with the delta's path
+   (worktree-relative) and the same worktree. A RATE_LIMITED report is
+   handled as on a first dispatch; BLOCKED and BACKEND_FAILURE park as
+   usual. Re-dispatch even if the acceptance command may already pass —
+   the implementer judges that.
+4. **Review.** Give `lanes-reviewer` the original spec, the delta, the
+   report, and the same worktree. Then append any SPEC_UPDATE and act on
+   the verdict as above.
+
+Never commit between rounds: every audit is cumulative from the first
+gate's baseline, and a task whose HEAD moved can't be re-gated. Never
+edit or remove a gated delta — later gates refuse it as `spec_changed`;
+a correction takes the next number.
+
+A gate refusal of `head_moved`, `config_changed` or `spec_changed`
+(the implementer reports BLOCKED with the gate's reason) parks the task
+with that reason. Recovery, including any git command the reason names,
+is the human's; don't run it yourself.
+
 ## Declared failover (`backend.failover_tiers`)
 
 When `lanes-implementer` reports RATE_LIMITED — every configured
@@ -84,26 +119,31 @@ non-empty, the task does not park. Spec:
    tier in `backend.tiers`; the failover model is
    `failover_tiers[min(i, failover_tiers.length - 1)]` — index for
    index, clamped to the last (cheapest) entry.
-2. **Re-dispatch the SAME task** — same spec, same worktree — to
+2. **Re-dispatch the SAME task** — the current spec (the original, or
+   in a FIX round the latest delta), same worktree — to
    `lanes-claude-implementer` via the Agent tool with `model:` set to
-   the mapped alias. One re-dispatch, not a ladder walk: the failover
-   list maps by tier; it is not a retry chain.
+   the mapped alias. Partial work stays in place; the gate reports it as
+   `carried`. Don't clean up or commit first, and re-dispatch even if the
+   acceptance command may already pass. One re-dispatch, not a ladder
+   walk: the failover list maps by tier; it is not a retry chain.
 3. **Mandatory audit re-run.** On ANY report from
    `lanes-claude-implementer`, run
    `node "${CLAUDE_PLUGIN_ROOT}/bin/lanes-validate.mjs" audit --task <task-id>`
-   yourself, from the main tree, BEFORE acting on the report. The
-   audit's JSON — not the agent's claims — is the changed-file
-   evidence handed to review. When they disagree: `out_of_scope`
+   yourself, from inside the task worktree (`cd <worktree> && …`),
+   BEFORE acting on the report. The audit's JSON — not the agent's
+   claims — is the changed-file evidence handed to review. When they
+   disagree: `out_of_scope`
    entries the report omitted → treat the task as
    IMPLEMENTED_WITH_DEVIATIONS with the audit's findings appended; any
-   `forbidden` path or `commits_past_base` entry → park the task
-   immediately, regardless of what the report claimed.
-4. **Review as always.** `lanes-reviewer` gets the spec, the report,
-   and the same worktree — a diff is a diff. A FIX round on a
-   failover-implemented task re-dispatches to
-   `lanes-claude-implementer` at the same model, not to the backend
-   (the pool is presumed still dry for this task). The
-   `automation.max_fix_rounds` cap applies unchanged.
+   `forbidden` path or `commits_past_base` entry, or a true
+   `branch_changed`, `spec_modified` or `main_config_changed` → park
+   the task immediately, regardless of what the report claimed.
+4. **Review as always.** `lanes-reviewer` gets the original spec (plus
+   the delta in a FIX round), the report, and the same worktree — a diff
+   is a diff. A later FIX round on a failover-implemented task follows
+   FIX rounds above but dispatches to `lanes-claude-implementer`
+   at the same model, not to the backend (the pool is presumed still dry
+   for this task). The `automation.max_fix_rounds` cap applies unchanged.
 5. **No third fallback.** If the Agent dispatch itself fails
    (Claude-side capacity or usage failure), park the task with the
    error as the reason.

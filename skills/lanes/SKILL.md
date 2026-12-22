@@ -95,22 +95,55 @@ Once the plan is approved:
    DELEGATE-routed task into the project's `tasks_dir`, validating each
    task's lane against `ROUTING.md` along the way.
 2. **Dispatch order must respect `Depends on`.** Uncommitted specs under
-   `tasks_dir` are fine — the dispatch gate's baseline allowlist covers
-   pipeline-owned paths, and the audit reports them as `allowlisted`,
-   never as scope violations. Commit specs whenever convenient for
-   history.
+   `tasks_dir` are fine: `worktree create` copies a task's spec into its
+   worktree, and in the main tree the gate allows pipeline-owned paths
+   and the audit reports them as `allowlisted`. A task worktree exempts
+   only that task's own spec, gated deltas and config copy. Commit specs
+   whenever convenient for history.
 3. For each DELEGATE spec, create its isolation worktree first:
    `node "${CLAUDE_PLUGIN_ROOT}/bin/lanes-validate.mjs" worktree create --spec <spec-path>`
    (per-task worktree at `.lanes/worktrees/<task-id>`, branch
-   `lanes/<task-id>`, clean at the recorded base). Dispatch
+   `lanes/<task-id>`, clean at the base commit). The first gate records
+   the task's one baseline; every later gate and audit is judged against
+   it. Dispatch
    `lanes-implementer` with the spec path AND the worktree path; then
    dispatch `lanes-reviewer` with the spec path, the implementer's
    report, and the SAME worktree path — implementer and reviewer must
-   audit the same tree. On APPROVE: commit the work inside the worktree,
-   merge `lanes/<task-id>` into your working branch, then
+   audit the same tree. Append any SPEC_UPDATE to MAIN's copy of the
+   original spec only. On APPROVE: commit the work inside the worktree,
+   delta files included, then on your working branch
+   `git merge refs/heads/lanes/<task-id>` (the full ref: a same-named tag
+   would win over the short name), then
    `… worktree remove --task <task-id>`. On REJECT: the worktree stays
    inspectable; dispose of it with `worktree remove` (add `--force` to
    discard its uncommitted work) when done.
+
+   On FIX, the reviewer's delta follows "Delta specs (FIX rounds)" in
+   `${CLAUDE_PLUGIN_ROOT}/templates/TEMPLATE.md`:
+   - Write it verbatim to
+     `<worktree>/<tasks_dir>/<task-id>.fix-<n>.md` (the `<n>` it
+     states), with no copy in main. Don't run `attention` on a delta: its
+     Touch is already checked, and `attention` refuses an empty Touch.
+   - Dispatch the implementer with the delta and the same worktree, then
+     the reviewer with the original, the delta, the report and that
+     worktree.
+   - Never commit between rounds. Never edit or remove a gated delta; a
+     correction takes the next number.
+   - A gate refusal of `head_moved`, `config_changed` or `spec_changed`
+     parks the task: give the human the reason, and leave any git command
+     it names to them.
+
+   **FIX rounds need a worktree.** If the task was dispatched without
+   one, don't write or gate a delta. Stop and offer the human two
+   choices:
+   - finish the fix by hand as KEEP work; or
+   - set the uncommitted work aside (not the spec), run
+     `worktree create` on the original spec, and restart from round 1.
+
+   `worktree create` is how any task starts over, since it clears the old
+   record. If the task already has a worktree, first
+   `worktree remove --task <task-id> --force` (discards its uncommitted
+   work) and delete the `lanes/<task-id>` branch if that kept it.
 4. KEEP tasks proceed via normal superpowers execution (no spec, no
    `lanes-implementer`, no `lanes-reviewer` — the usual superpowers
    inner loop and review).
@@ -121,7 +154,7 @@ Once the plan is approved:
    `automation.level: "manual"` (or no `automation` block) — every
    handoff is yours. At `"verdicts"`, handle reviewer verdicts
    unattended: APPROVE → commit in the worktree, merge, remove; FIX →
-   apply the delta spec and re-dispatch, up to
+   item 3's delta steps, up to
    `automation.max_fix_rounds` rounds, then park for the human; REJECT
    → always stop for the human. At `"roundabout"`, run
    `/lanes-run <plan>` instead of stepping through items 1–5 manually —
@@ -136,7 +169,8 @@ Once the plan is approved:
    category parks for the human, exactly like security-routed work.
    A task RATE_LIMITED past every backend tier parks too — unless the
    config declares `backend.failover_tiers`, in which case the
-   controller re-dispatches it ONCE to `lanes-claude-implementer`
+   controller re-dispatches the current spec (original or delta) ONCE,
+   in the same worktree, to `lanes-claude-implementer`
    (Claude implements it directly, same gate and report contract, with
    a mandatory controller-side audit re-run — see `/lanes-run`'s
    Declared failover section) and marks it

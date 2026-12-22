@@ -62,27 +62,35 @@ immutable-spec amendments apply to every dispatch exactly as always.
    AFTER all its dependencies have merged; until then it waits, and it
    parks if any dependency parks or lands partial. Within a stream,
    walk its Task/Lane Map serially in dependency order exactly as
-   `/lanes-run` does — including its Declared failover section: a
-   RATE_LIMITED task with `backend.failover_tiers` declared re-dispatches
-   once to `lanes-claude-implementer` (mapped model, mandatory
-   controller-side `audit --task` re-run; the task worktree is already
-   cut from the stream branch) — with three substitutions:
-   - **Attention check first.** Before dispatching any DELEGATE task, run
-     `… attention --spec <spec-path>`; any matching category parks the task on
-     arrival, category in the reason. A KEEP task whose Touch matches any `routing.attention` category
-     (or `routing.security_routed`) parks the same way — attention-matched and
-     security-routed work never runs unattended.
+   `/lanes-run` does — including its FIX rounds section (the delta goes
+   in the task worktree, never the stream worktree or main) and its
+   Declared failover section: a RATE_LIMITED task with
+   `backend.failover_tiers` declared re-dispatches its current spec
+   (original or delta) once to `lanes-claude-implementer` (mapped model,
+   partial work left in place, mandatory controller-side `audit --task`
+   re-run from inside the task worktree; that worktree is already cut
+   from the stream branch) — with three substitutions:
+   - **Attention check first.** Before a DELEGATE task's first dispatch
+     (never on a delta), run `… attention --spec <spec-path>`; any
+     matching category parks the task on arrival, category in the reason.
+     A KEEP task whose Touch matches any `routing.attention` category
+     (or `routing.security_routed`) parks the same way —
+     attention-matched and security-routed work never runs unattended.
    - **Task worktrees cut from the stream branch:**
      `… worktree create --spec <spec-path> --base highway/<id>`; an
-     APPROVE merges `lanes/<task-id>` into the STREAM branch inside the
-     stream worktree, then `… worktree remove --task <task-id>`.
+     APPROVE commits in the task worktree (delta files included), runs
+     `git merge refs/heads/lanes/<task-id>` inside the stream worktree,
+     so it lands on the STREAM branch (the full ref: a same-named tag
+     would win over the short name), then
+     `… worktree remove --task <task-id>`.
    - **KEEP tasks run inline in the stream worktree** via the normal
      superpowers loop. DELEGATE implementers for DIFFERENT streams may
      run concurrently as background agents; within one stream dispatch
      stays serial, and every review is a fresh `lanes-reviewer` given
      the spec, the implementer report, and the SAME task worktree.
-6. **Integrate.** When a stream's graph completes, merge `highway/<id>`
-   into `highway/integration` in stream-dependency order, inside the
+6. **Integrate.** When a stream's graph completes, merge
+   `refs/heads/highway/<id>` (the full ref, for the same reason) into
+   `highway/integration` in stream-dependency order, inside the
    integration worktree. A merge conflict → abort that merge, park the
    stream (branch intact), continue with streams not depending on it.
    A stream with parked tasks is **partial**: its landed work still

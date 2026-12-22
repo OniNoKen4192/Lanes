@@ -63,9 +63,15 @@ One check: `agents/lanes-reviewer.md` ships with `model: fable` in its
 frontmatter. Confirm that alias resolves to your own frontier model, or
 override it, before your first review.
 
+**Upgrading.** Finish in-flight tasks before you update the plugin. A
+newer version can refuse the baseline an older one recorded for a task,
+and that task then has to start over.
+
 ## Set up a project
 
-From the root of the project Lanes will operate on:
+From the root of the project Lanes will operate on (keep `.lanes` and
+your `tasks_dir` as real folders — a link or junction there isn't
+supported):
 
 1. **`/lanes-init`** — inspects your repo and drafts
    `.lanes/config.json`, the one per-project file every Lanes surface
@@ -143,9 +149,24 @@ commands below are what Claude runs on your behalf.
    every check itself and returns APPROVE, FIX (with a delta spec), or
    REJECT. Scope violations and security-routed touches are automatic
    REJECTs no matter how green the tests are.
-5. **You act on the verdict.** APPROVE → merge the task branch, remove
-   the worktree, next task. FIX → apply the delta, re-dispatch. REJECT →
-   it's yours now.
+5. **You act on the verdict.** APPROVE → commit in the task's worktree,
+   merge the task branch (`git merge refs/heads/lanes/<task-id>` — the
+   full name, because a tag with the same short name would win), remove
+   the worktree, next task. FIX → a FIX round (below). REJECT → it's
+   yours now.
+
+**FIX rounds.** The reviewer writes a *delta*: a short spec stating only
+what is wrong. Claude saves it in the task's worktree, not your main
+tree, as `<tasks_dir>/<task-id>.fix-<n>.md` (`<n>` counts from 1), and
+dispatches it into that same worktree. Nothing is committed between
+rounds: the task keeps the baseline recorded at its first dispatch
+(starting commit, spec, config), and every audit covers all the work
+since. So the delegate making a commit is a REJECT, never a FIX. Deltas
+are part of that record: don't edit or delete one (a correction gets the
+next number). They are committed with the task on APPROVE. A delta can't
+add files to the original's list; to undo a change outside it, the delta
+lists the file under Revert, which only takes files the audit reports as
+out of scope. FIX rounds need a worktree — see "When something refuses".
 
 KEEP tasks run through the ordinary superpowers inner loop the whole
 time, exactly as if Lanes weren't installed.
@@ -205,6 +226,9 @@ the backend approval mode, the tier lists) with `/lanes-config`:
 roundabout` sets one. Every write is schema-validated before it lands;
 a refused value leaves the file untouched.
 
+Change settings between runs. Any change to `.lanes/config.json` stops
+in-flight tasks until you restore it or start them over.
+
 ## The roundabout: `/lanes-run <plan>`
 
 Point it at an approved, lane-tagged plan. It emits specs if they're
@@ -224,7 +248,9 @@ aliases, best → cheapest — e.g. `["opus", "sonnet", "haiku"]`) and a
 task that exhausts every backend tier doesn't park: it re-dispatches
 once to `lanes-claude-implementer`, where Claude writes the code
 itself at the alias mapped to the task's tier — same gate before, an
-extra controller-run audit after, the same frontier review. Declaring
+extra controller-run audit after, the same frontier review. It works in
+the same worktree on top of whatever the backend left, and the audit
+covers both. Declaring
 the field is you pre-authorizing Claude-quota spend for exactly this
 case; the run report marks each such task
 `implemented-by: claude/<model>`. Leave it out (or `[]`) and
@@ -314,9 +340,29 @@ message is the troubleshooting guide. The common ones:
   strictness is the point — a misspelled security list must die loudly)
   or an older installed plugin reading a newer config: update the
   plugin.
-- **Gate: "working tree is not clean."** Commit or stash before
-  dispatching — every post-task diff must be attributable to the
-  delegate. (Pipeline-owned paths like specs and plans are exempt.)
+- **Gate: "working tree is not clean."** Commit or stash before a task's
+  first dispatch — every later change must be attributable to the
+  delegate. (In your main tree, pipeline-owned paths like specs and plans
+  are exempt.) A task's own worktree may carry uncommitted work between
+  rounds; leave it there. If the message also says "FIX rounds need a
+  worktree", don't commit: see that entry.
+- **Gate: "HEAD has moved from the baseline" or "HEAD is not on
+  lanes/…"** (`head_moved`). Something committed or switched branches in
+  the task's tree. Run the git commands the message names, in that tree,
+  yourself; the reset keeps the work.
+- **Gate: ".lanes/config.json differs from …"** (`config_changed`). Put
+  the config back as it was when the task was first dispatched. (If the
+  message says "the main repo's", remove the worktree and create it
+  again.)
+- **Gate: "FIX rounds need a worktree"** (`fix_round`). The task ran in a
+  shared tree, where its work can't be told from yours. Finish the fix by
+  hand, or set the changes aside (not the spec) and start the task over.
+- **"baseline record … is not state_version 2"** (gate or audit). An
+  older plugin version wrote it. Start the task over.
+- **Starting a task over.** Run `worktree remove --task <id> --force`
+  (this discards its uncommitted work; skip it if the task has no
+  worktree), delete the `lanes/<id>` branch if it was kept, then
+  `worktree create --spec <original spec>`, which clears the old record.
 - **Gate: Touch path matches `security_routed`.** That task can't be
   delegated, period. Re-plan it as KEEP.
 - **Backend tools unreachable (doctor warning).** The MCP server isn't

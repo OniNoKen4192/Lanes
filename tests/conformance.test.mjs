@@ -709,3 +709,27 @@ test("fix rounds: the reviewer blames the operator only with a worktree", () => 
     .split("**`spec_appendix_modified: true`**")[0].split("**`spec_modified: true`**");
   for (const item of [config, spec]) assert.match(item, /without\s+a\s+worktree/i);
 });
+
+test("fix rounds: controllers write deltas into the worktree", () => {
+  for (const f of ["commands/lanes-run.md", "skills/lanes/SKILL.md", "docs/USER-GUIDE.md"]) {
+    assert.ok(read(f).includes("<task-id>.fix-<n>.md"), `${f} should name the delta file`);
+  }
+  assert.ok(read("skills/lanes/SKILL.md").includes("FIX rounds need a worktree"));
+});
+
+test("fix rounds: failover audits the task worktree", () => {
+  const run = read("commands/lanes-run.md");
+  assert.ok(!/from the main tree/.test(run));
+  assert.ok(run.includes("from inside the task worktree"));
+});
+
+test("fix rounds: merges name the full branch ref", () => {
+  for (const f of ["commands/lanes-run.md", "skills/lanes/SKILL.md"]) {
+    assert.ok(read(f).includes("refs/heads/lanes/<task-id>"), `${f} should merge the full ref`);
+  }
+  assert.ok(read("commands/lanes-highway.md").includes("refs/heads/highway/<id>"));
+});
+
+test("fix rounds: docs say config changes stop in-flight tasks", () => {
+  for (const f of ["commands/lanes-config.md", "docs/USER-GUIDE.md"]) assert.match(read(f), /in-flight\s+tasks/);
+});

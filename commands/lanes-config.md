@@ -64,6 +64,12 @@ state plainly what the new value means:
   spend Claude quota on DELEGATE-routed work when the backend's tiers
   are exhausted; `failover none` revokes it.
 
+**Changing any setting stops in-flight tasks.** A task's baseline holds
+a hash of the whole `.lanes/config.json`, so after a change its next gate
+refuses (`config_changed`) and its audit reports violations
+(`main_config_changed`) until the config is restored or the task is
+restarted. Say so when you report old → new.
+
 On `ok: false`, render the reason verbatim and stop — the file was not
 modified; there is nothing to undo.
 
