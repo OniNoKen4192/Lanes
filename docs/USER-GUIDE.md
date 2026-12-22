@@ -352,8 +352,7 @@ message is the troubleshooting guide. The common ones:
   yourself; the reset keeps the work.
 - **Gate: ".lanes/config.json differs from …"** (`config_changed`). Put
   the config back as it was when the task was first dispatched. (If the
-  message says "the main repo's", remove the worktree and create it
-  again.)
+  message says "the main repo's", start the task over instead.)
 - **Gate: "FIX rounds need a worktree"** (`fix_round`). The task ran in a
   shared tree, where its work can't be told from yours. Finish the fix by
   hand, or set the changes aside (not the spec) and start the task over.
