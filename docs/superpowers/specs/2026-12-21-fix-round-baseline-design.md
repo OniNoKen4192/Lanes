@@ -103,6 +103,7 @@ Checked in this order. A refusal leaves the record untouched.
 | HEAD | HEAD differs from `base_sha` | `head_moved` |
 | Config | main's copy or this tree's copy differs from `config_sha256` | `config_changed` |
 | Original spec | the body in this tree, or in main if a copy exists there, differs from `spec_sha256` | `spec_changed` |
+| Earlier deltas | any recorded delta is missing or changed | `spec_changed` |
 | Submitted spec | it is neither the original at `spec_path` nor a valid delta (§5) | `spec` |
 | Routing and paths | as today | as today |
 | Uncommitted work | allowed in the task's own worktree; elsewhere, as today | `clean_baseline` |
@@ -204,8 +205,11 @@ is set at the start of a project, not while tasks are in flight.
 
 - `spec_modified` is also true if main's copy of the original changed, or if
   any gated delta is missing or changed.
-- Specs get the same file checks as the config: a non-regular file counts as
-  changed, and a staged version must match the recorded hash or, for the
+- Specs and the config must be regular files reached without passing through a
+  link: in the gated tree, a link at any level below the root counts as changed,
+  as does a staged entry that isn't a regular file. A project whose `tasks_dir`
+  or `.lanes` is itself a link is therefore not supported.
+- A staged version must match the recorded hash or, for the
   original, the version at `base_sha`.
 - In a task's own worktree, the allowlist shrinks to the original spec, gated
   deltas and the unmodified config, compared as exact, case-sensitive paths.
