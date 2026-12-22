@@ -632,11 +632,38 @@ function onTaskBranch(taskId) {
   return gitOrNull("symbolic-ref", "-q", "HEAD") === ref && gitOrNull("rev-parse", "-q", "--verify", ref) !== null;
 }
 
-// False when the tree's config is missing, not a regular file, or differs.
+// lstat of rel below root, taking no link on the way (a Windows junction is
+// one): undefined if nothing is there, null if a level of rel is a link.
+function lstatBelow(root, rel) {
+  let p = root;
+  let stat = null;
+  for (const part of normalizePath(rel).split("/")) {
+    p = path.join(p, part);
+    try { stat = fs.lstatSync(p); } catch (err) {
+      // ENOTDIR: a parent is now a file, so there is nothing here either.
+      if (err.code === "ENOENT" || err.code === "ENOTDIR") return undefined;
+      throw err;
+    }
+    if (stat.isSymbolicLink()) return null;
+  }
+  return stat;
+}
+
+// The text of the spec or config at rel below root; undefined if nothing is
+// there, null if it is not a regular file or is reached through a link,
+// neither of which is read.
+function regularText(root, rel) {
+  const stat = lstatBelow(root, rel);
+  if (!stat) return stat;
+  return stat.isFile() ? fs.readFileSync(path.join(root, rel), "utf8") : null;
+}
+
+// False when the tree's config is missing, not a regular file, behind a
+// link, or differs.
 function treeConfigMatches(root, sha) {
-  const p = path.join(root, ".lanes", "config.json");
   try {
-    return fs.lstatSync(p).isFile() && eolHash(fs.readFileSync(p, "utf8")) === sha;
+    const text = regularText(root, ".lanes/config.json");
+    return typeof text === "string" && eolHash(text) === sha;
   } catch {
     return false;
   }
@@ -646,24 +673,14 @@ function mainConfigSha() {
   return eolHash(fs.readFileSync(path.join(mainRepoRoot(), ".lanes", "config.json"), "utf8"));
 }
 
-// A spec's text; undefined if nothing is there, null if what is there is not
-// a regular file, which is never read (a symlink would be read through).
-function specText(p) {
-  let stat;
-  try { stat = fs.lstatSync(p); } catch (err) {
-    // ENOTDIR: a parent is now a file, so there is no spec here either.
-    if (err.code === "ENOENT" || err.code === "ENOTDIR") return undefined;
-    throw err;
-  }
-  return stat.isFile() ? fs.readFileSync(p, "utf8") : null;
-}
-
 // Has the original spec's body changed? The tree must still hold it;
-// main's copy counts only if there is one.
+// main's copy counts only if there is one, and only the file itself is
+// checked for being a link there.
 function originalSpecDrift(state, root) {
   const drifted = (text) => text === null || eolHash(specBody(text)) !== state.spec_sha256;
-  const inTree = specText(path.join(root, state.spec_path));
-  const inMain = specText(path.join(mainRepoRoot(), state.spec_path));
+  const inTree = regularText(root, state.spec_path);
+  const mainCopy = path.join(mainRepoRoot(), state.spec_path);
+  const inMain = regularText(path.dirname(mainCopy), path.basename(mainCopy));
   return inTree === undefined || drifted(inTree) || (inMain !== undefined && drifted(inMain));
 }
 
@@ -752,16 +769,16 @@ function runGate(specPathArg) {
   try { config = loadConfig(mainRepoRoot()); } catch (err) { gateFail("config", String(err.message || err)); }
 
   const specPath = normalizePath(specPathArg);
-  let stat;
-  try { stat = fs.lstatSync(specPath); } catch { gateFail("spec", `spec file not found: ${specPath}`); }
   const outside = () => gateFail("spec", `spec path is outside the repo: ${specPathArg}`);
   if (path.isAbsolute(specPath) || specPath.includes(":") || /(^|\/)\.\.(\/|$)/.test(specPath)) outside();
-  if (!stat.isFile()) {
+  const stat = lstatBelow(root, specPath);
+  if (stat === undefined) gateFail("spec", `spec file not found: ${specPath}`);
+  if (!stat?.isFile()) {
+    const what = "not a regular file reached without a link";
     if (isRecordedSpec(specPath)) {
-      gateFail("spec_changed",
-        `the spec ${specPath} is no longer a regular file — restore it, or recreate the worktree`);
+      gateFail("spec_changed", `the spec ${specPath} is ${what} — restore it, or recreate the worktree`);
     }
-    gateFail("spec", `spec is not a regular file: ${specPath}`);
+    gateFail("spec", `the spec is ${what}: ${specPath}`);
   }
   if (!resolvedInsideRepo(specPath, rootReal)) outside();
   const text = fs.readFileSync(specPath, "utf8");
@@ -826,6 +843,14 @@ function runGate(specPathArg) {
       gateFail("spec_changed",
         `the original spec ${baseline.spec_path} changed or is missing since the first gate — `
         + "restore it, or recreate the worktree");
+    }
+    const changed = baseline.fix_rounds.filter((r) => deltaTampered(baseline, root, r));
+    if (changed.length) {
+      // The submitted latest delta, edited, is refused as a bad delta (§5).
+      const latest = baseline.fix_rounds.at(-1);
+      const submitted = delta && changed[0] === latest && specPath === latest.path;
+      gateFail(submitted ? "spec" : "spec_changed",
+        `the gated delta ${changed[0].path} changed or is missing — restore it, or recreate the worktree`);
     }
     if (delta) {
       // §5.1: marker, name and directory agree; rounds are taken in order
@@ -952,10 +977,20 @@ function blobText(ref) {
   }
 }
 
+// The mode of the index entry at exactly rel, null if there is none.
+function stagedMode(rel) {
+  const entry = gitz("ls-files", "-s", "-z", "--", `:(literal)${rel}`).split("\0")
+    .find((e) => e.slice(e.indexOf("\t") + 1) === rel);
+  return entry ? entry.split(" ")[0] : null;
+}
+
 // Does the index hold something other than what was recorded (the hash of
 // the part of the file that pick returns) or the whole file at base_sha? A
-// tampered copy must not hide behind a restored one (§6.2, §6.3).
+// tampered copy must not hide behind a restored one (§6.2, §6.3). A staged
+// link or submodule is never what was recorded.
 function stagedTampered(state, rel, sha, pick = (text) => text) {
+  const mode = stagedMode(rel);
+  if (mode && !mode.startsWith("100")) return true;
   const staged = blobText(`:${rel}`);
   if (staged !== null && eolHash(pick(staged)) === sha) return false;
   const base = blobText(`${state.base_sha}:${rel}`);
@@ -969,16 +1004,18 @@ function treeConfigTampered(state, root) {
   return !treeConfigMatches(root, state.config_sha256) || stagedTampered(state, CONFIG_PATH, state.config_sha256);
 }
 
-// Has the original spec or any gated delta changed? A delta need not be in
-// the index at all.
+// Has a gated delta changed or gone? It need not be in the index at all.
+function deltaTampered(state, root, round) {
+  const text = regularText(root, round.path);
+  return typeof text !== "string" || eolHash(text) !== round.sha256
+    || (stagedMode(round.path) !== null && stagedTampered(state, round.path, round.sha256));
+}
+
+// Has the original spec or any gated delta changed?
 function specTampered(state, root) {
   return originalSpecDrift(state, root)
     || stagedTampered(state, state.spec_path, state.spec_sha256, specBody)
-    || state.fix_rounds.some((r) => {
-      const text = specText(path.join(root, r.path));
-      return typeof text !== "string" || eolHash(text) !== r.sha256
-        || (blobText(`:${r.path}`) !== null && stagedTampered(state, r.path, r.sha256));
-    });
+    || state.fix_rounds.some((r) => deltaTampered(state, root, r));
 }
 
 // The cumulative audit of everything since the baseline, against the
@@ -1003,7 +1040,7 @@ function buildAuditReport(state, config) {
   const branch = `refs/heads/lanes/${state.task}`;
   const tips = [head, own && gitOrNull("rev-parse", "-q", "--verify", branch)].filter(Boolean);
 
-  const original = specText(state.spec_path);
+  const original = regularText(root, state.spec_path);
   const report = {
     task: state.task,
     base_sha: state.base_sha,

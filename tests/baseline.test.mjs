@@ -720,11 +720,12 @@ test("a delta is not carried work, and a delta gate carries the rest", (t) => {
   assert.equal(g.json.regate, true);
 });
 
+// Only the index can hold something beneath a delta path: on disk the delta
+// has to stay a file, or the gate refuses it.
 test("carried names what lies beneath a delta path", (t) => {
   const h = setup(t);
   passes(h.delta(1));
-  swaps.directory(path.join(h.wt, DELTA));
-  h.write(`${DELTA}/extra.js`, "x\n");
+  h.git("update-index", "--add", "--cacheinfo", `100644,${blob(h, "x\n")},${DELTA}/extra.js`);
   const g = h.gate();
   passes(g);
   assert.deepEqual(g.json.carried, [`${DELTA}/extra.js`]);
@@ -736,4 +737,113 @@ test("a first gate lets nothing beside the spec through", (t) => {
   const g = h.gate();
   refuses(g, "clean_baseline");
   assert.deepEqual(g.json.dirty, [`${SPEC}.bak`]);
+});
+
+const blob = (h, text) => execFileSync("git", ["-C", h.wt, "hash-object", "-w", "--stdin"],
+  { input: text, encoding: "utf8" }).trim();
+
+// A junction on Windows, which needs no privilege; a directory symlink elsewhere.
+const link = (target, at) => fs.symlinkSync(target, at, "junction");
+
+// Replaces a folder of the worktree with a link to target.
+function linkFolder(h, rel, target) {
+  fs.rmSync(path.join(h.wt, rel), { recursive: true });
+  link(target, path.join(h.wt, rel));
+}
+
+// Moves a folder of the worktree aside and links the old name to it.
+function moveBehindLink(h, rel, to) {
+  fs.renameSync(path.join(h.wt, rel), path.join(h.wt, to));
+  link(path.join(h.wt, to), path.join(h.wt, rel));
+}
+
+const refusedAsChanged = (h, rel = SPEC) => {
+  specModified(h);
+  const before = h.recordText();
+  changedRefusal(h.gate(rel));
+  assert.equal(h.recordText(), before);
+};
+
+test("a tasks folder linked to main's copy counts as changed", (t) => {
+  const h = setup(t);
+  linkFolder(h, "docs/tasks", path.join(h.main, "docs", "tasks"));
+  refusedAsChanged(h);
+});
+
+test("a tasks folder linked within a docs/** Touch counts as changed", (t) => {
+  const h = setup(t, { spec: T2_SPEC.replace("src/lib/thing.js", "docs/**") });
+  moveBehindLink(h, "docs/tasks", "docs/other");
+  refusedAsChanged(h);
+});
+
+test("a first gate through a linked folder is refused", (t) => {
+  const h = setup(t, { gate: false });
+  moveBehindLink(h, "docs/tasks", "docs/other");
+  refuses(h.gate(), "spec");
+  assert.ok(!fs.existsSync(path.join(h.main, ".lanes", "state", "T2.json")));
+});
+
+test("a linked .lanes folder is a changed config", (t) => {
+  const h = setup(t);
+  linkFolder(h, ".lanes", path.join(h.main, ".lanes"));
+  const a = h.audit();
+  assert.equal(a.status, 2, a.stdout + a.stderr);
+  assert.ok(a.json.forbidden.some((f) => f.list === "enforcement_config"), a.stdout);
+  refuses(h.gate(), "config_changed");
+});
+
+// The original sits outside the tasks folder, so only the delta is behind the link.
+test("a delta behind a linked folder counts as changed", (t) => {
+  const h = setup(t, { gate: false });
+  const original = "docs/T2.md";
+  fs.renameSync(path.join(h.wt, SPEC), path.join(h.wt, original));
+  passes(h.gate(original));
+  passes(h.delta(1));
+  moveBehindLink(h, "docs/tasks", "docs/other");
+  refusedAsChanged(h, original);
+  changedRefusal(h.gate(DELTA));
+});
+
+test("an original staged as a symlink is spec_modified", (t) => {
+  const h = setup(t);
+  h.git("update-index", "--add", "--cacheinfo", `120000,${blob(h, T2_SPEC)},${SPEC}`);
+  specModified(h);
+});
+
+test("a delta staged as a submodule is spec_modified", (t) => {
+  const h = setup(t);
+  passes(h.delta(1));
+  h.git("update-index", "--add", "--cacheinfo", `160000,${"1".repeat(40)},${DELTA}`);
+  specModified(h);
+});
+
+test("a config staged as a symlink is forbidden", (t) => {
+  const h = setup(t);
+  const text = fs.readFileSync(path.join(h.wt, ".lanes/config.json"), "utf8");
+  h.git("update-index", "--add", "--cacheinfo", `120000,${blob(h, text)},.lanes/config.json`);
+  assert.deepEqual(h.audit().json.forbidden.map((f) => f.list), ["enforcement_config"]);
+});
+
+test("an edited earlier delta blocks the next round", (t) => {
+  const h = setup(t);
+  passes(h.delta(1));
+  h.append(DELTA, "\nedited\n");
+  const before = h.recordText();
+  changedRefusal(h.delta(2));
+  assert.equal(h.recordText(), before);
+});
+
+test("a deleted earlier delta blocks re-gating the original", (t) => {
+  const h = setup(t);
+  passes(h.delta(1));
+  fs.rmSync(path.join(h.wt, DELTA));
+  changedRefusal(h.gate());
+});
+
+test("the latest delta tampered in the index is refused as spec", (t) => {
+  const h = setup(t);
+  passes(h.delta(1));
+  stageTampered(h, DELTA, deltaSpec(1, { touch: ["src/lib/thing.test.js"] }));
+  refuses(h.gate(DELTA), "spec");
+  changedRefusal(h.gate());
 });
