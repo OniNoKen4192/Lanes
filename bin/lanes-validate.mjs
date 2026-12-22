@@ -785,7 +785,11 @@ function runGate(specPathArg) {
   const spec = parseSpec(specBody(text));
   if (!spec.taskId) gateFail("spec", "spec has no '**Task ID**:' entry in Meta");
   if (!SAFE_ID.test(spec.taskId)) gateFail("spec", idError(spec.taskId));
-  if (!spec.touch.length) gateFail("spec", "spec's Touch table is empty or unparseable");
+  // Only a delta that reverts something may leave Touch empty (§5.2).
+  const delta = isDeltaSpec(spec, specPath);
+  if (!spec.touch.length && !(delta && spec.revert.length)) {
+    gateFail("spec", "spec's Touch table is empty or unparseable");
+  }
 
   // Routing law (§3.1 check 4): a keep-hinted spec never dispatches.
   if ((spec.modelHint || "").toLowerCase() === "keep") {
@@ -804,7 +808,6 @@ function runGate(specPathArg) {
 
   // A delta is the FIX round of a task with its own worktree (§8): elsewhere
   // the delegate's uncommitted work cannot be told from anyone else's.
-  const delta = isDeltaSpec(spec, specPath);
   if (delta && !own) {
     gateFail("fix_round",
       "FIX rounds need a worktree, and a delta spec is gated only in its task's own — "
@@ -894,6 +897,10 @@ function runGate(specPathArg) {
     }
   }
 
+  if (!delta && spec.revert.length) {
+    gateFail("spec", "only a delta spec may have a Revert table");
+  }
+
   // Uncommitted work. In the task's own worktree a first gate allows only
   // what 'worktree create' puts there, and a re-gate carries anything.
   // Elsewhere: clean except the pipeline allowlist (§3.1 check 2, §2 decision 3).
@@ -930,6 +937,20 @@ function runGate(specPathArg) {
           `Touch path '${t}' matches ${list} pattern '${hit}' — this task must be routed KEEP, not dispatched`,
           { path: p, list, pattern: hit });
       }
+    }
+  }
+
+  // Revert (fix-round design §5.2): each path is out of scope in the
+  // cumulative audit right now. A repeat gate skips this, since the file may
+  // already be restored. The submitted delta counts as recorded, so it can't
+  // name itself.
+  if (newRound && spec.revert.length) {
+    const outOfScope = buildAuditReport({ ...baseline, fix_rounds: [...baseline.fix_rounds, newRound] }, config)
+      .out_of_scope;
+    const bad = spec.revert.find((entry) => !outOfScope.includes(normalizePath(entry)));
+    if (bad !== undefined) {
+      gateFail("spec", `Revert path '${bad}' is refused — only a file that is currently out of scope can be reverted`,
+        { path: normalizePath(bad) });
     }
   }
 

@@ -847,3 +847,63 @@ test("the latest delta tampered in the index is refused as spec", (t) => {
   refuses(h.gate(DELTA), "spec");
   changedRefusal(h.gate());
 });
+
+test("revert 25: reverting an out-of-scope file clears it", (t) => {
+  const h = setup(t);
+  h.write("src/extra.js", "x\n");
+  passes(h.delta(1, { touch: [], revert: ["src/extra.js"] }));
+  assert.deepEqual(h.audit().json.out_of_scope, ["src/extra.js"]); // no scope granted
+  fs.rmSync(path.join(h.wt, "src/extra.js"));
+  passes(h.audit());
+});
+
+test("revert 26: Revert refuses forbidden, in-scope and unchanged paths", (t) => {
+  const h = setup(t);
+  h.append("src/auth.ts", "// x\n");
+  h.append("src/lib/thing.js", "// x\n");
+  for (const p of ["src/auth.ts", "src/lib/thing.js", "package.json"]) {
+    refuses(h.delta(1, { revert: [p] }), "spec");
+  }
+  assert.deepEqual(h.record().fix_rounds, []);
+});
+
+test("revert 27: re-gating a delta whose revert is done still passes", (t) => {
+  const h = setup(t);
+  h.write("src/extra.js", "x\n");
+  passes(h.delta(1, { touch: [], revert: ["src/extra.js"] }));
+  fs.rmSync(path.join(h.wt, "src/extra.js"));
+  passes(h.gate("docs/tasks/T2.fix-1.md"));
+});
+
+test("Revert paths are literal, case-sensitive and never the delta itself", (t) => {
+  const h = setup(t);
+  h.write("src/extra.js", "x\n");
+  const before = h.recordText();
+  for (const p of ["src/*.js", "src/Extra.js", "docs/tasks/T2.fix-1.md"]) {
+    const g = h.delta(1, { touch: [], revert: ["src/extra.js", p] });
+    refuses(g, "spec");
+    assert.ok(g.json.reason.includes(`'${p}'`), g.json.reason);
+    assert.match(g.json.reason, /only a file that is currently out of scope can be reverted/);
+  }
+  assert.equal(h.recordText(), before);
+  passes(h.delta(1, { touch: [], revert: [".\\src\\extra.js"] }));
+});
+
+test("a delta with neither Touch nor Revert is refused", (t) => {
+  const h = setup(t);
+  refuses(h.delta(1, { touch: [] }), "spec");
+});
+
+const REVERT_TABLE = "\n### Revert\n| Path | Action | Notes |\n|---|---|---|\n| `src/a.js` | delete | x |\n";
+
+test("Revert in an original spec is refused", (t) => {
+  const h = setup(t, { gate: false, spec: T2_SPEC + REVERT_TABLE });
+  refuses(h.gate(), "spec");
+  assert.ok(!fs.existsSync(path.join(h.main, ".lanes", "state", "T2.json")));
+});
+
+test("Revert added to a gated original is refused on re-gate", (t) => {
+  const h = setup(t);
+  h.append(SPEC, REVERT_TABLE);
+  refuses(h.gate(), "spec_changed");
+});
