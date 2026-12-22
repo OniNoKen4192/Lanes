@@ -557,20 +557,47 @@ function isOwnWorktree(root, taskId) {
   return treePathKey(treeRootRel(root)) === treePathKey(`.lanes/worktrees/${taskId}`);
 }
 
-// A tree at <main>/.lanes/worktrees/<name> must still resolve to <main>. A
-// replaced .git would make the delegate's own tree stand in for main's
-// config, spec and records, so <main> comes from the tree's path, not from
-// git. Assumes the cwd is `root` (design §4).
-function assertStillWorktree(root) {
-  const real = fs.realpathSync.native(root);
-  const parent = path.dirname(real);
-  if (treePathKey(path.basename(parent)) !== "worktrees"
-      || treePathKey(path.basename(path.dirname(parent))) !== ".lanes") return;
-  const main = path.dirname(path.dirname(parent));
-  if (treePathKey(fs.realpathSync.native(mainRepoRoot())) !== treePathKey(main)) {
-    throw new Error(`the tree ${real} is no longer a worktree of this repo (${main}) — `
+// A caller standing in <main>/.lanes/worktrees/<name> must be in that tree,
+// and the tree must still resolve to <main>. A replaced .git would make the
+// delegate's own files stand in for main's config, spec and records, and can
+// misreport its top level (core.worktree), so what to expect comes from the
+// cwd's real path, not from git. Run before trusting other git output (§4).
+function assertStillWorktree() {
+  // The outermost match: a delegate can nest a look-alike inside its tree.
+  let tree = null;
+  for (let dir = fs.realpathSync.native(process.cwd()); dir !== path.dirname(dir); dir = path.dirname(dir)) {
+    const parent = path.dirname(dir);
+    if (treePathKey(path.basename(parent)) === "worktrees"
+        && treePathKey(path.basename(path.dirname(parent))) === ".lanes") tree = dir;
+  }
+  if (!tree) return;
+  const main = path.dirname(path.dirname(path.dirname(tree)));
+  const key = (p) => treePathKey(fs.realpathSync.native(p));
+  let intact = false;
+  try {
+    intact = key(git("rev-parse", "--show-toplevel")) === key(tree) && key(mainRepoRoot()) === key(main);
+  } catch {}
+  if (!intact) {
+    throw new Error(`the tree ${tree} is no longer a worktree of this repo (${main}) — `
       + `its .git leads elsewhere; recreate the worktree`);
   }
+}
+
+// git's output, or null when git itself says no (not merely failing to run).
+function gitOrNull(...args) {
+  try {
+    return execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trimEnd();
+  } catch (err) {
+    if (typeof err.status !== "number") throw err;
+    return null;
+  }
+}
+
+// A task worktree's branch is what gets merged, so HEAD must be on it and it
+// must exist: commits left there behind a detached HEAD would merge unseen.
+function onTaskBranch(taskId) {
+  const ref = `refs/heads/lanes/${taskId}`;
+  return gitOrNull("symbolic-ref", "-q", "HEAD") === ref && gitOrNull("rev-parse", "-q", "--verify", ref) !== null;
 }
 
 // False when the tree's config is missing, not a regular file, or differs.
@@ -610,7 +637,7 @@ function enterBaselineRoot(state) {
     throw new Error(`the recorded tree ${root} is missing or is no longer its own git worktree — `
       + `the task cannot be audited`);
   }
-  assertStillWorktree(root);
+  assertStillWorktree();
   return root;
 }
 
@@ -657,10 +684,10 @@ function resolvedInsideRepo(p, rootReal) {
 
 function runGate(specPathArg) {
   if (!specPathArg) { console.error("gate: --spec <path> required"); process.exit(1); }
+  try { assertStillWorktree(); } catch (err) { gateFail("baseline_root", String(err.message || err)); }
   const root = git("rev-parse", "--show-toplevel");
   process.chdir(root);
   const rootReal = normalizePath(fs.realpathSync(root)).toLowerCase();
-  try { assertStillWorktree(root); } catch (err) { gateFail("baseline_root", String(err.message || err)); }
 
   let config;
   try { config = loadConfig(mainRepoRoot()); } catch (err) { gateFail("config", String(err.message || err)); }
@@ -702,6 +729,12 @@ function runGate(specPathArg) {
       gateFail("baseline_root",
         `task ${spec.taskId} was first gated in '${baseline.root}' — gate it from that tree`);
     }
+    if (own && !onTaskBranch(spec.taskId)) {
+      gateFail("head_moved",
+        `HEAD is not on lanes/${spec.taskId}, the branch that gets merged — park the task; a human runs `
+        + `'git switch lanes/${spec.taskId}', then, if HEAD has moved from the baseline ${baseline.base_sha}, `
+        + `'git reset --soft ${baseline.base_sha}'`);
+    }
     if (git("rev-parse", "HEAD") !== baseline.base_sha) {
       gateFail("head_moved",
         `HEAD has moved from the baseline ${baseline.base_sha} — park the task; a human runs `
@@ -718,9 +751,16 @@ function runGate(specPathArg) {
     if (treePathKey(fs.realpathSync.native(specPath)) !== treePathKey(fs.realpathSync.native(baseline.spec_path))) {
       gateFail("spec", `task ${spec.taskId} was first gated with ${baseline.spec_path}, not ${specPath}`);
     }
-  } else if (treeRootRel(root) !== "." && !treeConfigMatches(root, mainConfigSha())) {
-    gateFail("config_changed",
-      "this tree's .lanes/config.json differs from the main repo's — recreate the worktree");
+  } else {
+    if (own && !onTaskBranch(spec.taskId)) {
+      gateFail("head_moved",
+        `HEAD is not on lanes/${spec.taskId}, the branch that gets merged — a human runs `
+        + `'git switch lanes/${spec.taskId}'`);
+    }
+    if (treeRootRel(root) !== "." && !treeConfigMatches(root, mainConfigSha())) {
+      gateFail("config_changed",
+        "this tree's .lanes/config.json differs from the main repo's — recreate the worktree");
+    }
   }
 
   // Uncommitted work. In the task's own worktree a first gate allows only
@@ -815,16 +855,23 @@ function treeConfigTampered(state, root) {
 // original Touch list (§6). Assumes the cwd is the recorded root.
 function buildAuditReport(state, config) {
   const root = process.cwd();
+  const own = isOwnWorktree(root, state.task);
+  // Null on an unborn HEAD, which a deleted task branch leaves behind.
+  const head = gitOrNull("rev-parse", "-q", "--verify", "HEAD");
 
   // All four surfaces (§3.2): committed, staged, unstaged, untracked.
   const changed = new Set();
   const collect = (out) => { for (const p of diffPathsZ(out)) changed.add(p); };
-  collect(gitz("diff", "--name-status", "-z", `${state.base_sha}..HEAD`));
-  collect(gitz("diff", "--name-status", "-z", "--cached"));
+  if (head) collect(gitz("diff", "--name-status", "-z", `${state.base_sha}..HEAD`));
+  collect(gitz("diff", "--name-status", "-z", "--cached", ...(head ? [] : [state.base_sha])));
   collect(gitz("diff", "--name-status", "-z"));
   for (const p of gitz("ls-files", "--others", "--exclude-standard", "-z").split("\0")) {
     if (p) changed.add(normalizePath(p));
   }
+
+  // Commits past the base, from HEAD and from the branch that gets merged.
+  const branch = `refs/heads/lanes/${state.task}`;
+  const tips = [head, own && gitOrNull("rev-parse", "-q", "--verify", branch)].filter(Boolean);
 
   const report = {
     task: state.task,
@@ -833,7 +880,8 @@ function buildAuditReport(state, config) {
     spec_appendix_modified: fs.existsSync(state.spec_path)
       && eolHash(specAppendix(fs.readFileSync(state.spec_path, "utf8"))) !== state.spec_appendix_sha256,
     main_config_changed: mainConfigSha() !== state.config_sha256,
-    commits_past_base: git("rev-list", `${state.base_sha}..HEAD`).split("\n").filter(Boolean),
+    branch_changed: own && !onTaskBranch(state.task),
+    commits_past_base: tips.length ? git("rev-list", ...tips, `^${state.base_sha}`).split("\n").filter(Boolean) : [],
     in_scope: [], out_of_scope: [], forbidden: [], allowlisted: [],
   };
 
@@ -843,7 +891,7 @@ function buildAuditReport(state, config) {
     changed.delete(CONFIG_PATH);
   }
 
-  const allowed = isOwnWorktree(root, state.task)
+  const allowed = own
     ? (p) => ownAllowlist(state).includes(p)
     : (p) => matchAny([".lanes", config.pipeline.tasks_dir, config.pipeline.plans_dir, config.pipeline.ledger], p);
   for (const p of [...changed].sort()) {
@@ -867,7 +915,7 @@ function buildAuditReport(state, config) {
   }
   report.verdict =
     (report.forbidden.length || report.out_of_scope.length || report.commits_past_base.length
-      || report.spec_modified || report.main_config_changed)
+      || report.branch_changed || report.spec_modified || report.main_config_changed)
       ? "violations" : "clean";
   return report;
 }
@@ -884,9 +932,7 @@ function runAudit(taskIdArg) {
   try {
     // Before any record is read: called from inside a detached tree, the
     // record found would be the delegate's.
-    const here = git("rev-parse", "--show-toplevel");
-    process.chdir(here);
-    assertStillWorktree(here);
+    assertStillWorktree();
     const state = readBaseline(taskIdArg);
     if (!state) refuse(`no baseline state at ${statePathFor(taskIdArg)} — was this task dispatched through the gate?`);
     enterBaselineRoot(state);

@@ -385,9 +385,9 @@ function detach(h) {
     { recursive: true, filter: (src) => path.basename(src) !== "worktrees" });
 }
 
-const plantRecord = (h) => {
+const plantRecord = (h, root = ".") => {
   fs.mkdirSync(path.join(h.wt, ".lanes", "state"), { recursive: true });
-  h.write(".lanes/state/T2.json", JSON.stringify({ ...h.record(), root: "." }));
+  h.write(".lanes/state/T2.json", JSON.stringify({ ...h.record(), root }));
 };
 
 const detached = /no longer a worktree of this repo/;
@@ -419,3 +419,80 @@ test("17f: gate from inside a detached worktree is refused", (t) => {
   refuses(g, "baseline_root");
   assert.match(g.json.reason, detached);
 });
+
+// A replaced .git can misreport its own top level: core.worktree points it
+// at a clean copy, where the planted record says the task was gated.
+test("17g: core.worktree cannot move a detached worktree's top level", (t) => {
+  const h = setup(t);
+  detach(h);
+  const copy = path.join(h.wt, "x");
+  fs.mkdirSync(copy);
+  for (const e of fs.readdirSync(h.wt)) {
+    if (e !== "x" && e !== ".git") fs.cpSync(path.join(h.wt, e), path.join(copy, e), { recursive: true });
+  }
+  plantRecord(h, "x");
+  h.write("src/evil.js", "evil\n");
+  h.git("config", "-f", path.join(h.wt, ".git", "config"), "core.worktree", copy.replaceAll("\\", "/"));
+  for (const cwd of [h.wt, path.join(h.wt, "src")]) {
+    const a = h.audit(cwd);
+    assert.equal(a.status, 2, a.stdout + a.stderr);
+    assert.match(a.json.error, detached);
+  }
+  const g = h.gate();
+  refuses(g, "baseline_root");
+  assert.match(g.json.reason, detached);
+});
+
+// The delegate commits on the task branch, then detaches back to the base.
+function hideCommit(h) {
+  h.write("src/evil.js", "x\n");
+  h.git("add", "src/evil.js"); h.git("commit", "-qm", "evil");
+  h.git("switch", "-q", "--detach", h.record().base_sha);
+}
+
+test("22: a commit left on the task branch behind a detached HEAD fails the audit", (t) => {
+  const h = setup(t);
+  const clean = h.audit();
+  passes(clean);
+  assert.equal(clean.json.branch_changed, false);
+  hideCommit(h);
+  const a = h.audit();
+  assert.equal(a.status, 2, a.stdout + a.stderr);
+  assert.equal(a.json.branch_changed, true);
+  assert.equal(a.json.commits_past_base.length, 1);
+});
+
+test("23: re-gating with HEAD off the task branch is head_moved", (t) => {
+  const h = setup(t);
+  const before = h.recordText();
+  hideCommit(h);
+  const g = h.gate();
+  refuses(g, "head_moved");
+  assert.ok(g.json.reason.includes("git switch lanes/T2"), g.json.reason);
+  assert.ok(g.json.reason.includes(`git reset --soft ${h.record().base_sha}`));
+  assert.equal(h.recordText(), before);
+});
+
+test("24: a first gate off the task branch is head_moved", (t) => {
+  const h = setup(t, { gate: false });
+  h.git("switch", "-q", "--detach");
+  refuses(h.gate(), "head_moved");
+  assert.ok(!fs.existsSync(path.join(h.main, ".lanes", "state", "T2.json")));
+});
+
+for (const [name, lose] of [
+  ["deleted", (h) => h.git("update-ref", "-d", "refs/heads/lanes/T2")],
+  ["renamed", (h) => h.git("branch", "-m", "lanes/T2", "elsewhere")],
+]) {
+  test(`25: a ${name} task branch is branch_changed, not a crash`, (t) => {
+    const h = setup(t);
+    h.append("src/lib/thing.js", "// work\n");
+    lose(h);
+    const a = h.audit();
+    assert.equal(a.status, 2, a.stdout + a.stderr);
+    assert.equal(a.json.branch_changed, true);
+    assert.deepEqual(a.json.in_scope, ["src/lib/thing.js"]);
+    assert.deepEqual(a.json.out_of_scope, []);
+    refuses(h.gate(), "head_moved");
+  });
+}
