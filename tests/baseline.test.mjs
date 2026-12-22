@@ -59,7 +59,7 @@ const refuses = (r, check) => {
   assert.equal(r.json.check, check);
 };
 
-test("1: round 1 out-of-scope file is still flagged in round 2", { todo: "delta specs" }, (t) => {
+test("1: round 1 out-of-scope file is still flagged in round 2", (t) => {
   const h = setup(t);
   const base = h.record().base_sha;
   h.write("src/extra.js", "x\n");
@@ -72,7 +72,7 @@ test("1: round 1 out-of-scope file is still flagged in round 2", { todo: "delta 
   assert.equal(h.record().base_sha, base);
 });
 
-test("2: delegate-edited original Touch table is refused", { todo: "delta specs" }, (t) => {
+test("2: delegate-edited original Touch table is refused", (t) => {
   const h = setup(t);
   const touch = h.record().touch;
   h.write("src/extra.js", "x\n");
@@ -85,7 +85,7 @@ test("2: delegate-edited original Touch table is refused", { todo: "delta specs"
   assert.deepEqual(h.record().touch, touch);
 });
 
-test("3: delegate-edited delta Touch table is refused", { todo: "delta specs" }, (t) => {
+test("3: delegate-edited delta Touch table is refused", (t) => {
   const h = setup(t);
   h.append("src/lib/thing.js", "// round 1\n");
   passes(h.delta(1));
@@ -496,3 +496,244 @@ for (const [name, lose] of [
     refuses(h.gate(), "head_moved");
   });
 }
+
+test("22: delta Touch outside the original is refused", (t) => {
+  const h = setup(t);
+  const before = h.recordText();
+  refuses(h.delta(1, { touch: ["src/other.js"] }), "spec");
+  assert.equal(h.recordText(), before);
+});
+
+test("23: a literal under an original glob passes; a new glob does not", (t) => {
+  const h = setup(t, { spec: T2_SPEC.replace("src/lib/thing.js", "src/lib/**") });
+  refuses(h.delta(1, { touch: ["src/lib/*.js"] }), "spec");
+  passes(h.delta(1, { touch: ["src/lib/new.js"] }));
+});
+
+test("23b: backslashes and case differences are the same path", (t) => {
+  const h = setup(t);
+  passes(h.delta(1, { touch: ["SRC\\lib\\Thing.js"] }));
+});
+
+test("24: marker, filename and round order must agree", (t) => {
+  const h = setup(t);
+  refuses(h.delta(2), "spec"); // skips round 1
+  h.write("docs/tasks/T2.fix-1.md", deltaSpec(2));
+  refuses(h.gate("docs/tasks/T2.fix-1.md"), "spec");
+  h.write("docs/tasks/T2.fix-1.md", deltaSpec(1).replace("- **Fix round**: 1\n", ""));
+  refuses(h.gate("docs/tasks/T2.fix-1.md"), "spec");
+  h.write("docs/T2.fix-1.md", deltaSpec(1));
+  refuses(h.gate("docs/T2.fix-1.md"), "spec");
+});
+
+test("rounds append in order and repeat gates add nothing", (t) => {
+  const h = setup(t);
+  const g = h.delta(1);
+  passes(g);
+  assert.equal(g.json.fix_round, 1);
+  passes(h.gate("docs/tasks/T2.fix-1.md"));
+  passes(h.delta(2));
+  assert.deepEqual(h.record().fix_rounds.map((r) => r.round), [1, 2]);
+  refuses(h.gate("docs/tasks/T2.fix-1.md"), "spec"); // superseded
+  passes(h.audit());
+});
+
+test("a delta cannot be a task's first gate", (t) => {
+  const h = setup(t, { gate: false });
+  refuses(h.delta(1), "spec");
+});
+
+test("31: a delta without a worktree is refused, even on a clean tree", (t) => {
+  const h = setup(t, { gate: false });
+  passes(h.gate("docs/tasks/T1.md", h.main));
+  h.write("docs/tasks/T1.fix-1.md", deltaSpec(1).replace("**: T2", "**: T1"), h.main);
+  const g = h.gate("docs/tasks/T1.fix-1.md", h.main);
+  refuses(g, "fix_round");
+  assert.match(g.json.reason, /worktree create/);
+});
+
+test("31b: the user's own linked worktree gates once but takes no deltas", (t) => {
+  const h = setup(t, { gate: false });
+  const own = path.join(h.main, ".worktrees", "session"); // not under .lanes/worktrees: those gate only their own task
+  execFileSync("git", ["-C", h.main, "worktree", "add", "-q", "-b", "session", own]);
+  passes(h.gate("docs/tasks/T1.md", own));
+  h.write("docs/tasks/T1.fix-1.md", deltaSpec(1).replace("**: T2", "**: T1"), own);
+  refuses(h.gate("docs/tasks/T1.fix-1.md", own), "fix_round");
+});
+
+const DELTA = "docs/tasks/T2.fix-1.md";
+
+// Swaps a file for something that is not a regular file. A symlink points at
+// an identical copy, so reading through it would see nothing wrong.
+const swaps = {
+  directory: (p) => { fs.rmSync(p); fs.mkdirSync(p); },
+  symlink: (p, t) => {
+    const copy = `${p}.copy`;
+    fs.renameSync(p, copy);
+    try {
+      fs.symlinkSync(copy, p, "file");
+    } catch (err) {
+      if (err.code !== "EPERM") throw err;
+      t.skip("this system does not let us create symlinks");
+      return false;
+    }
+  },
+};
+
+const changedRefusal = (r) => {
+  refuses(r, "spec_changed");
+  assert.match(r.json.reason, /restore .*recreate the worktree/);
+};
+
+for (const [kind, swap] of Object.entries(swaps)) {
+  for (const where of ["wt", "main"]) {
+    test(`an original that is a ${kind} in ${where} counts as changed`, (t) => {
+      const h = setup(t);
+      h.append("src/lib/thing.js", "// work\n");
+      const before = h.recordText();
+      if (swap(path.join(h[where], SPEC), t) === false) return;
+      const a = h.audit();
+      assert.equal(a.status, 2, a.stdout + a.stderr);
+      assert.equal(a.json.spec_modified, true);
+      assert.deepEqual(a.json.in_scope, ["src/lib/thing.js"]);
+      changedRefusal(h.gate());
+      assert.equal(h.recordText(), before);
+    });
+  }
+
+  test(`a gated delta that is a ${kind} counts as changed`, (t) => {
+    const h = setup(t);
+    h.append("src/lib/thing.js", "// work\n");
+    passes(h.delta(1));
+    const before = h.recordText();
+    if (swap(path.join(h.wt, DELTA), t) === false) return;
+    const a = h.audit();
+    assert.equal(a.status, 2, a.stdout + a.stderr);
+    assert.equal(a.json.spec_modified, true);
+    assert.deepEqual(a.json.in_scope, ["src/lib/thing.js"]);
+    changedRefusal(h.gate(DELTA));
+    assert.equal(h.recordText(), before);
+  });
+
+  test(`a first gate refuses a spec that is a ${kind}`, (t) => {
+    const h = setup(t, { gate: false });
+    if (swap(path.join(h.wt, SPEC), t) === false) return;
+    refuses(h.gate(), "spec");
+    assert.ok(!fs.existsSync(path.join(h.main, ".lanes", "state", "T2.json")));
+  });
+}
+
+test("a file where the spec's folder was is spec_modified, not a crash", (t) => {
+  const h = setup(t);
+  fs.rmSync(path.join(h.wt, "docs", "tasks"), { recursive: true });
+  h.write("docs/tasks", "x\n");
+  const a = h.audit();
+  assert.equal(a.status, 2, a.stdout + a.stderr);
+  assert.equal(a.json.spec_modified, true);
+  assert.ok(a.json.out_of_scope.includes("docs/tasks"));
+});
+
+test("a changed original names the next step", (t) => {
+  const h = setup(t);
+  h.write(SPEC, T2_SPEC.replace("change X", "change Y"));
+  changedRefusal(h.gate());
+});
+
+// Stages text at rel, then puts the working copy back.
+function stageTampered(h, rel, text) {
+  const good = fs.readFileSync(path.join(h.wt, rel));
+  h.write(rel, text);
+  h.git("add", rel);
+  h.write(rel, good);
+}
+
+const commitInMain = (rel, text) => (fx) => {
+  fs.writeFileSync(path.join(fx.dir, rel), text);
+  fx.commit(`add ${rel}`);
+};
+
+const specModified = (h) => {
+  const a = h.audit();
+  assert.equal(a.status, 2, a.stdout + a.stderr);
+  assert.equal(a.json.spec_modified, true);
+};
+
+test("a tampered original hidden in the index is spec_modified", (t) => {
+  const h = setup(t);
+  stageTampered(h, SPEC, T2_SPEC.replace("change X", "change Y"));
+  specModified(h);
+});
+
+test("a tampered delta hidden in the index is spec_modified", (t) => {
+  const h = setup(t);
+  passes(h.delta(1));
+  stageTampered(h, DELTA, deltaSpec(1, { touch: ["src/lib/thing.test.js"] }));
+  specModified(h);
+});
+
+test("an original dropped from the index is spec_modified", (t) => {
+  const h = setup(t, { before: (fx) => fx.commit("commit the spec") });
+  passes(h.audit());
+  h.git("rm", "-q", "--cached", SPEC);
+  specModified(h);
+});
+
+test("faithfully staged specs audit clean", (t) => {
+  const h = setup(t);
+  passes(h.delta(1));
+  h.append(SPEC, "\n## Amendments\n\n### A1\n- **Deviation**: x\n");
+  h.git("add", SPEC, DELTA);
+  const a = h.audit();
+  passes(a);
+  assert.equal(a.json.spec_modified, false);
+});
+
+// Committed at base and edited since, uncommitted, in main: the index still
+// holds the base version, which is nobody's tampering.
+test("an index still holding the base version of the original is clean", (t) => {
+  const h = setup(t, { before: (fx) => {
+    commitInMain(SPEC, T2_SPEC.replace("change X", "old"))(fx);
+    fs.writeFileSync(path.join(fx.dir, SPEC), T2_SPEC);
+  } });
+  passes(h.audit());
+});
+
+test("an index still holding an old delta from base is clean", (t) => {
+  const h = setup(t, { before: commitInMain(DELTA, "# an old delta\n") });
+  passes(h.delta(1));
+  passes(h.audit());
+});
+
+test("a missing gated delta is spec_modified", (t) => {
+  const h = setup(t);
+  passes(h.delta(1));
+  fs.rmSync(path.join(h.wt, DELTA));
+  specModified(h);
+});
+
+test("a delta is not carried work, and a delta gate carries the rest", (t) => {
+  const h = setup(t);
+  h.append("src/lib/thing.js", "// round 1\n");
+  const g = h.delta(1);
+  passes(g);
+  assert.deepEqual(g.json.carried, ["src/lib/thing.js"]);
+  assert.equal(g.json.regate, true);
+});
+
+test("carried names what lies beneath a delta path", (t) => {
+  const h = setup(t);
+  passes(h.delta(1));
+  swaps.directory(path.join(h.wt, DELTA));
+  h.write(`${DELTA}/extra.js`, "x\n");
+  const g = h.gate();
+  passes(g);
+  assert.deepEqual(g.json.carried, [`${DELTA}/extra.js`]);
+});
+
+test("a first gate lets nothing beside the spec through", (t) => {
+  const h = setup(t, { gate: false });
+  h.write(`${SPEC}.bak`, "x\n");
+  const g = h.gate();
+  refuses(g, "clean_baseline");
+  assert.deepEqual(g.json.dirty, [`${SPEC}.bak`]);
+});
