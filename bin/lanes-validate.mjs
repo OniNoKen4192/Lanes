@@ -532,6 +532,12 @@ function readBaseline(taskId) {
   if (record?.state_version !== 2) refuse("is not state_version 2");
   // Exact match: a case-insensitive filesystem hands T2's file to t2.
   if (record.task !== taskId) refuse(`belongs to task '${record.task}', not '${taskId}'`);
+  // The audit verdict rests on these, so a wrong shape is not trusted either.
+  const malformed = [
+    ...["touch", "fix_rounds"].filter((k) => !Array.isArray(record[k])),
+    ...["base_sha", "root", "spec_path", "spec_sha256", "config_sha256"].filter((k) => typeof record[k] !== "string"),
+  ];
+  if (malformed.length) refuse(`has a missing or wrong-shaped field (${malformed.join(", ")})`);
   return record;
 }
 
@@ -574,9 +580,33 @@ function originalSpecDrift(state, root) {
   return !fs.existsSync(inTree) || drifted(inTree) || (fs.existsSync(inMain) && drifted(inMain));
 }
 
+// Changes into the recorded tree, wherever the caller stands. A directory
+// that git no longer treats as that tree would be judged as its parent.
+function enterBaselineRoot(state) {
+  const root = path.resolve(mainRepoRoot(), state.root);
+  const key = (p) => treePathKey(fs.realpathSync.native(p));
+  let intact = false;
+  try {
+    process.chdir(root);
+    intact = key(git("rev-parse", "--show-toplevel")) === key(root);
+  } catch {}
+  if (!intact) {
+    throw new Error(`the recorded tree ${root} is missing or is no longer its own git worktree — `
+      + `the task cannot be audited`);
+  }
+  return root;
+}
+
 // The paths a task's own worktree may carry that are not its work.
 function ownAllowlist(state) {
   return [state.spec_path, ".lanes/config.json", ...state.fix_rounds.map((r) => r.path)];
+}
+
+// Membership for exact file paths. Not matchAny: it reads * and ? as
+// globs, ignores case, and matches everything beneath a literal.
+function isListedPath(list, p) {
+  const key = treePathKey(p);
+  return list.some((q) => treePathKey(q) === key);
 }
 
 function submodulePaths() {
@@ -685,10 +715,10 @@ function runGate(specPathArg) {
   // Elsewhere: clean except the pipeline allowlist (§3.1 check 2, §2 decision 3).
   const uncommitted = statusPathsZ(gitz("status", "--porcelain", "-z", "--untracked-files=all"));
   if (!(own && baseline)) {
-    const allowlist = own
-      ? [specPath, ".lanes/config.json"]
-      : [".lanes", config.pipeline.tasks_dir, config.pipeline.plans_dir, config.pipeline.ledger];
-    const dirty = uncommitted.filter((p) => !matchAny(allowlist, p));
+    const allowed = own
+      ? (p) => isListedPath([specPath, ".lanes/config.json"], p)
+      : (p) => matchAny([".lanes", config.pipeline.tasks_dir, config.pipeline.plans_dir, config.pipeline.ledger], p);
+    const dirty = uncommitted.filter((p) => !allowed(p));
     if (dirty.length) {
       gateFail("clean_baseline",
         "working tree is not clean — commit or stash these before dispatching so every post-task diff is attributable to the delegate"
@@ -740,31 +770,38 @@ function runGate(specPathArg) {
     fs.mkdirSync(path.dirname(statePath), { recursive: true });
     fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + "\n", { flag: "wx" });
   }
-  const carried = own ? uncommitted.filter((p) => !matchAny(ownAllowlist(state), p)).sort() : [];
+  const carried = own ? uncommitted.filter((p) => !isListedPath(ownAllowlist(state), p)).sort() : [];
   console.log(JSON.stringify({ ok: true, task: spec.taskId, base_sha: state.base_sha, state_path: statePath,
     regate: Boolean(baseline), fix_round: 0, carried }));
 }
 
 // ---------------------------------------------------------------- audit
 
-function runAudit(taskIdArg) {
-  if (!taskIdArg) { console.error("audit: --task <id> required"); process.exit(1); }
-  if (!SAFE_ID.test(taskIdArg)) {
-    console.log(JSON.stringify({ task: taskIdArg, verdict: "violations", error: idError(taskIdArg) }));
-    process.exit(2);
-  }
-  const root = git("rev-parse", "--show-toplevel");
-  process.chdir(root);
-  const config = loadConfig(mainRepoRoot());
+const CONFIG_PATH = ".lanes/config.json";
 
-  const refuse = (error) => {
-    console.log(JSON.stringify({ task: taskIdArg, verdict: "violations", error }));
-    process.exit(2);
-  };
-  let state;
-  try { state = readBaseline(taskIdArg); } catch (err) { refuse(String(err.message || err)); }
-  if (!state) refuse(`no baseline state at ${statePathFor(taskIdArg)} — was this task dispatched through the gate?`);
-  const specText = fs.readFileSync(state.spec_path, "utf8");
+// eolHash of a git blob such as ":path" or "<sha>:path", null if absent.
+function blobHash(ref) {
+  try {
+    return eolHash(execFileSync("git", ["show", ref], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }));
+  } catch (err) {
+    if (err.status !== 128) throw err;
+    return null;
+  }
+}
+
+// Has the task tree's config been changed, in the working copy or in the
+// index? A weakened copy must not hide behind a restored file (§6.2).
+function treeConfigTampered(state, root) {
+  if (!treeConfigMatches(root, state.config_sha256)) return true;
+  const staged = blobHash(`:${CONFIG_PATH}`);
+  if (staged === state.config_sha256) return false;
+  return staged !== blobHash(`${state.base_sha}:${CONFIG_PATH}`);
+}
+
+// The cumulative audit of everything since the baseline, against the
+// original Touch list (§6). Assumes the cwd is the recorded root.
+function buildAuditReport(state, config) {
+  const root = process.cwd();
 
   // All four surfaces (§3.2): committed, staged, unstaged, untracked.
   const changed = new Set();
@@ -776,22 +813,33 @@ function runAudit(taskIdArg) {
     if (p) changed.add(normalizePath(p));
   }
 
-  const allowlist = [".lanes", config.pipeline.tasks_dir, config.pipeline.plans_dir, config.pipeline.ledger];
   const report = {
     task: state.task,
     base_sha: state.base_sha,
-    spec_modified: eolHash(specBody(specText)) !== state.spec_sha256,
-    spec_appendix_modified: eolHash(specAppendix(specText)) !== state.spec_appendix_sha256,
+    spec_modified: originalSpecDrift(state, root),
+    spec_appendix_modified: fs.existsSync(state.spec_path)
+      && eolHash(specAppendix(fs.readFileSync(state.spec_path, "utf8"))) !== state.spec_appendix_sha256,
+    main_config_changed: mainConfigSha() !== state.config_sha256,
     commits_past_base: git("rev-list", `${state.base_sha}..HEAD`).split("\n").filter(Boolean),
     in_scope: [], out_of_scope: [], forbidden: [], allowlisted: [],
   };
+
+  // Config runs before the allowlist and overrides Touch.
+  if (treeConfigTampered(state, root)) {
+    report.forbidden.push({ path: CONFIG_PATH, list: "enforcement_config", pattern: CONFIG_PATH });
+    for (const p of changed) if (isListedPath([CONFIG_PATH], p)) changed.delete(p);
+  }
+
+  const allowed = isOwnWorktree(root, state.task)
+    ? (p) => isListedPath(ownAllowlist(state), p)
+    : (p) => matchAny([".lanes", config.pipeline.tasks_dir, config.pipeline.plans_dir, config.pipeline.ledger], p);
   for (const p of [...changed].sort()) {
     // Deny beats allow (§6.7): forbidden wins even over the pipeline allowlist.
     const secHit = matchAny(config.routing.security_routed, p);
     const dntHit = secHit ? null : matchAny(config.routing.do_not_touch, p);
     if (secHit || dntHit) {
       report.forbidden.push({ path: p, list: secHit ? "security_routed" : "do_not_touch", pattern: secHit || dntHit });
-    } else if (matchAny(allowlist, p)) {
+    } else if (allowed(p)) {
       report.allowlisted.push(p);
     } else if (matchAny(state.touch, p)) {
       report.in_scope.push(p);
@@ -800,8 +848,29 @@ function runAudit(taskIdArg) {
     }
   }
   report.verdict =
-    (report.forbidden.length || report.out_of_scope.length || report.commits_past_base.length || report.spec_modified)
+    (report.forbidden.length || report.out_of_scope.length || report.commits_past_base.length
+      || report.spec_modified || report.main_config_changed)
       ? "violations" : "clean";
+  return report;
+}
+
+function runAudit(taskIdArg) {
+  if (!taskIdArg) { console.error("audit: --task <id> required"); process.exit(1); }
+  const refuse = (error) => {
+    console.log(JSON.stringify({ task: taskIdArg, verdict: "violations", error }));
+    process.exit(2);
+  };
+  if (!SAFE_ID.test(taskIdArg)) refuse(idError(taskIdArg));
+
+  let report;
+  try {
+    const state = readBaseline(taskIdArg);
+    if (!state) refuse(`no baseline state at ${statePathFor(taskIdArg)} — was this task dispatched through the gate?`);
+    enterBaselineRoot(state);
+    report = buildAuditReport(state, loadConfig(mainRepoRoot()));
+  } catch (err) {
+    refuse(String(err.message || err));
+  }
   console.log(JSON.stringify(report, null, 2));
   process.exit(report.verdict === "clean" ? 0 : 2);
 }

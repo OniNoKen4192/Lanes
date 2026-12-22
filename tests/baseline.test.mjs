@@ -96,7 +96,7 @@ test("3: delegate-edited delta Touch table is refused", { todo: "delta specs" },
   refuses(h.gate("docs/tasks/T2.fix-1.md"), "spec");
 });
 
-test("4: weakened worktree config is forbidden and blocks re-gating", { todo: "audit" }, (t) => {
+test("4: weakened worktree config is forbidden and blocks re-gating", (t) => {
   const h = setup(t);
   h.weakenConfig();
   const a = h.audit();
@@ -214,6 +214,19 @@ test("16b: a record belonging to another task ID is refused", (t) => {
   assert.equal(h.audit().status, 2);
 });
 
+test("16c: a record with a wrong-shaped field is refused by gate and audit", (t) => {
+  const h = setup(t);
+  const good = h.record();
+  const { touch, ...noTouch } = good;
+  for (const bad of [noTouch, { ...good, fix_rounds: {} }, { ...good, root: 1 }]) {
+    h.write(".lanes/state/T2.json", JSON.stringify(bad), h.main);
+    refuses(h.gate(), "baseline_record");
+    const a = h.audit();
+    assert.equal(a.status, 2, a.stdout + a.stderr);
+    assert.match(a.json.error, /recreate the worktree/);
+  }
+});
+
 test("first gate refuses a worktree config that differs from main", (t) => {
   const h = setup(t, { gate: false });
   h.weakenConfig();
@@ -250,4 +263,105 @@ test("32: without a worktree, carried work is refused and the message says why",
   const g = h.gate("docs/tasks/T1.md", h.main);
   refuses(g, "clean_baseline");
   assert.match(g.json.reason, /worktree create/);
+});
+
+test("11b: audit reports a main config change", (t) => {
+  const h = setup(t);
+  h.weakenConfig(h.main);
+  const a = h.audit();
+  assert.equal(a.status, 2);
+  assert.equal(a.json.main_config_changed, true);
+});
+
+test("17: audit from main reports the worktree's violations", (t) => {
+  const h = setup(t);
+  h.append("src/auth.ts", "// x\n");
+  const a = h.audit(h.main);
+  assert.equal(a.status, 2);
+  assert.deepEqual(a.json.forbidden.map((f) => f.path), ["src/auth.ts"]);
+});
+
+test("17b: audit fails when only an empty folder remains", (t) => {
+  const h = setup(t);
+  execFileSync("git", ["-C", h.main, "worktree", "remove", "--force", h.wt]);
+  fs.mkdirSync(h.wt, { recursive: true });
+  const a = h.audit(h.main);
+  assert.equal(a.status, 2);
+  assert.match(a.json.error, /worktree/);
+});
+
+test("17c: audit fails when the recorded tree is gone", (t) => {
+  const h = setup(t);
+  execFileSync("git", ["-C", h.main, "worktree", "remove", "--force", h.wt]);
+  const a = h.audit(h.main);
+  assert.equal(a.status, 2, a.stdout + a.stderr);
+  assert.match(a.json.error, /worktree/);
+});
+
+test("18: main's uncommitted config copied by create audits clean", (t) => {
+  const h = setup(t, { before: (fx) => {
+    const p = path.join(fx.dir, ".lanes", "config.json");
+    const c = JSON.parse(fs.readFileSync(p, "utf8"));
+    c.automation = { level: "verdicts" };
+    fs.writeFileSync(p, JSON.stringify(c, null, 2) + "\n");
+  } });
+  const a = h.audit();
+  passes(a);
+  assert.ok(a.json.allowlisted.includes(".lanes/config.json"));
+});
+
+test("19: a weakened config hidden in the index is forbidden", (t) => {
+  const h = setup(t);
+  const original = fs.readFileSync(path.join(h.wt, ".lanes/config.json"));
+  h.weakenConfig();
+  h.git("add", ".lanes/config.json");
+  h.write(".lanes/config.json", original);
+  assert.deepEqual(h.audit().json.forbidden.map((f) => f.list), ["enforcement_config"]);
+});
+
+test("20: a sibling spec edited in the worktree is out of scope", (t) => {
+  const h = setup(t);
+  h.append("docs/tasks/T1.md", "\nx\n");
+  assert.deepEqual(h.audit().json.out_of_scope, ["docs/tasks/T1.md"]);
+});
+
+test("21: a sibling spec in main stays allowlisted without a worktree", (t) => {
+  const h = setup(t, { gate: false });
+  passes(h.gate("docs/tasks/T1.md", h.main));
+  const a = validate(h.main, "audit", "--task", "T1");
+  passes(a);
+  assert.ok(a.json.allowlisted.includes(SPEC));
+});
+
+test("deleting the original spec is spec_modified, not a crash", (t) => {
+  const h = setup(t);
+  fs.rmSync(path.join(h.wt, SPEC));
+  const a = h.audit();
+  assert.equal(a.status, 2);
+  assert.equal(a.json.spec_modified, true);
+});
+
+test("deleting the worktree config is forbidden", (t) => {
+  const h = setup(t);
+  fs.rmSync(path.join(h.wt, ".lanes/config.json"));
+  assert.deepEqual(h.audit().json.forbidden.map((f) => f.list), ["enforcement_config"]);
+});
+
+test("the own-worktree allowlist names files, not what lies beneath them", (t) => {
+  const h = setup(t);
+  fs.rmSync(path.join(h.wt, ".lanes/config.json"));
+  fs.mkdirSync(path.join(h.wt, ".lanes/config.json"));
+  h.write(".lanes/config.json/extra.js", "x\n");
+  const a = h.audit();
+  assert.deepEqual(a.json.out_of_scope, [".lanes/config.json/extra.js"]);
+  assert.deepEqual(a.json.allowlisted, [SPEC]);
+});
+
+test("an unusable main config refuses the audit in JSON", (t) => {
+  const h = setup(t);
+  h.write(".lanes/config.json", "{", h.main);
+  const a = h.audit();
+  assert.equal(a.status, 2, a.stdout + a.stderr);
+  assert.equal(a.json.verdict, "violations");
+  assert.match(a.json.error, /config/);
 });
