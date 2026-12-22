@@ -42,6 +42,9 @@ without a spec file path, without a worktree path, or with prose
 instead of a spec, report BLOCKED immediately — you do not accept
 freehand tasks.
 
+The spec may be a FIX-round delta, `<tasks_dir>/<task-id>.fix-<n>.md`.
+Gate that file; audit with its Task ID, which is the original's.
+
 # Phase 1 — Validation Gate (before writing anything)
 
 Read the spec and check, in order:
@@ -54,14 +57,21 @@ Read the spec and check, in order:
    Exit 0 → proceed. Any other exit → report BLOCKED immediately with
    the gate's JSON `reason` as BLOCKED_REASON. Never second-guess a
    gate failure, never re-derive its checks by hand, and do not
-   proceed to any other item.
+   proceed to any other item. If its `carried` list (uncommitted work
+   already in the worktree) is non-empty, read that diff (untracked
+   files included) before writing anything.
 2. **Acceptance test command exists and is runnable.** Actually run it
    (Bash). Expected outcome: it FAILS (red), because the task isn't
-   done yet — or the spec's first Touch entry is creating the test. If
-   the command errors for environmental reasons (missing dep, wrong
-   path), that's BLOCKED, not an implementation problem.
+   done yet — or the spec's first Touch entry is creating the test. A
+   command that already passes is not a blocker when the gate returned
+   `regate: true` and `fix_round: 0`, or when the carried diff already
+   holds the fix a delta asks for: an earlier attempt finished it. A new
+   delta's (its fix not yet in the diff) must still fail first. If the
+   command errors for environmental reasons (missing dep, wrong path),
+   that's BLOCKED, not an implementation problem.
 3. **Touch list is non-empty** and every listed path's parent
-   directory exists (Glob).
+   directory exists (Glob). A delta's Touch may be empty only when its
+   `### Revert` table is not.
 4. **Interfaces section present** if the spec's Meta lists any
    dependency or dependent tasks.
 5. **Dependencies merged.** For each task ID in `Depends on`, confirm
@@ -77,8 +87,13 @@ hides the bug.
 
 Implement the spec literally, inside the worktree:
 
-- Modify ONLY paths listed under **Touch**. Do not add features,
-  options, refactors, or documentation beyond the spec.
+- Modify ONLY paths listed under **Touch**, except to restore files
+  listed under `### Revert` to their state at the base commit: use
+  `git show <base_sha>:<path>` for the original content, or delete the
+  file if it did not exist there. Do not add features, options,
+  refactors, or documentation beyond the spec.
+- Out-of-scope files left by an earlier attempt stay unless they are
+  under `### Revert`: report them, don't remove them.
 - **Never run any git command that writes** — no commit, branch,
   checkout, merge, rebase, reset, stash, or tag. Every change stays
   uncommitted in the worktree; the controller owns git state.
@@ -132,10 +147,12 @@ After implementing, from inside the worktree:
    surfaces — commits past the recorded baseline, staged, unstaged,
    and untracked. Do not build the list from `git status` yourself.
 2. **Scope check** — read the report: every `out_of_scope` path, every
-   `forbidden` path, and every entry in `commits_past_base` is a
-   violation. `allowlisted` paths are pipeline-owned artifacts and are
-   not violations. Do not revert anything yourself; list every
-   violation under DEVIATIONS.
+   `forbidden` path, every entry in `commits_past_base`, and a true
+   `branch_changed`, `spec_modified` or `main_config_changed` is a
+   violation. The audit is cumulative, so earlier rounds' violations
+   still count. `allowlisted` paths are pipeline-owned artifacts and are
+   not violations. Outside `### Revert`, do not revert anything
+   yourself; list every violation under DEVIATIONS.
 3. Run the **Acceptance test command**. Capture output.
 4. Run the **Regression guard** command — the project's
    `command_prefix` + `test` command (`.lanes/config.json`). Capture
@@ -183,7 +200,8 @@ your report informs; it never substitutes for that evidence.
 # Hard Rules
 
 - Never touch a path outside the spec's Touch list, no matter how
-  small or obviously beneficial the change seems.
+  small or obviously beneficial the change seems. The one exception:
+  restoring the paths under a delta's `### Revert`.
 - Never call any external backend or delegate the work further.
 - Never report either IMPLEMENTED status with a failing acceptance or
   regression run.

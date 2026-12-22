@@ -169,6 +169,45 @@ the contract evolved: hash of the original, verdict reference, the
 deviation, the acceptance rationale, affected paths, and replacement
 acceptance criteria when they changed.
 
+## Delta specs (FIX rounds)
+
+A FIX verdict is carried by a delta spec, a new file beside the original:
+`<tasks_dir>/<task-id>.fix-<n>.md`, `n` counting from 1. The reviewer
+emits it; the controller writes it verbatim into the task's own worktree
+(no copy in the main tree), the only place the gate accepts it. It has
+the template's sections, stating only what is wrong. What differs:
+
+```markdown
+## Meta
+- **Task ID**: <the original's, unchanged>
+- **Fix round**: <n>
+- **Depends on**: none
+- **Model hint**: <the original's>
+
+## Files
+
+### Touch
+| Path | Action | Notes |
+|------|--------|-------|
+| `<app_subdir>/src/lib/example.ts` | modify | <what is wrong> |
+
+### Revert
+| Path | Action | Notes |
+|------|--------|-------|
+| `<app_subdir>/src/lib/extra.ts` | delete | not present at <base_sha> |
+```
+
+- **Touch**: each entry equals an entry in the original's Touch table, or
+  is a literal path one of them matches. No new globs, even narrower
+  ones. The audit still judges every round against the original's list.
+- **Revert** (only when needed, above `### Do NOT touch`): files to put
+  back as they were at `base_sha`. Only a path the audit currently lists
+  as `out_of_scope` qualifies, never a `forbidden` one. Write the real
+  `base_sha` in Notes. Touch may be empty when Revert is not.
+- A gated delta is never edited. A correction takes the next number and
+  counts toward `automation.max_fix_rounds`.
+- Amendments go on the original, never on a delta.
+
 ## Planner Emission Rules (for the planner, KEEP lane)
 
 1. **One task = one reviewable diff.** If the Touch list exceeds ~4 files or
@@ -202,7 +241,8 @@ acceptance criteria when they changed.
 Refuse the spec (STATUS: BLOCKED, before dispatching to the delegate
 backend) if any of:
 - Acceptance section missing or test command not runnable
-- Touch list empty
+- Touch list empty (a delta spec may leave it empty if `### Revert` is
+  not)
 - Interfaces section missing for any task marked as having dependencies
   or dependents
 
@@ -214,8 +254,8 @@ success is not evidence; the test output is.
 
 ## Reviewer Checklist (for the `lanes-reviewer` agent)
 
-1. Diff touches only files in the Touch list → any violation is an automatic
-   fail, even if tests pass
+1. Diff touches only files in the Touch list (the original's, in every
+   round) → any violation is an automatic fail, even if tests pass
 2. Acceptance criteria each traceable to a test in the diff
 3. Interfaces match the spec exactly — names, types, error contracts
 4. DEVIATIONS section reviewed: each deviation either accepted (recorded
@@ -232,4 +272,5 @@ success is not evidence; the test output is.
    project's `review_suite.route_map`, treat that as a spec error and run
    the IDs that path maps to, at minimum.
 6. Verdict: APPROVE | FIX (attach delta spec: only what's wrong and the
-   acceptance command that proves it fixed) | REJECT (re-plan)
+   acceptance command that proves it fixed — see "Delta specs") |
+   REJECT (re-plan)

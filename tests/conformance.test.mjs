@@ -673,3 +673,23 @@ test("config command: docs teach /lanes-config", () => {
   assert.ok(read("templates/config.example.md").includes("/lanes-config"),
     "config.example.md should point at /lanes-config");
 });
+
+// ------------------------------------------------ Fix rounds (2026-12-21)
+
+test("fix rounds: template and agents share the delta contract", () => {
+  const template = read("templates/TEMPLATE.md");
+  assert.ok(template.includes("## Delta specs (FIX rounds)"));
+  assert.ok(template.includes("- **Fix round**: <n>"));
+  for (const f of ["templates/TEMPLATE.md", "agents/lanes-reviewer.md", "agents/lanes-implementer.md", "agents/lanes-claude-implementer.md"]) {
+    assert.ok(read(f).includes("<task-id>.fix-<n>.md"), `${f} should name the delta file`);
+    assert.ok(read(f).includes("### Revert"), `${f} should cover Revert`);
+  }
+  assert.ok(read("agents/lanes-claude-implementer.md").includes("`carried`"));
+});
+
+test("fix rounds: a delegate commit is a REJECT", () => {
+  const reviewer = read("agents/lanes-reviewer.md");
+  assert.ok(!reviewer.includes("automatic FIX at minimum"));
+  assert.match(reviewer, /delegate commit is an automatic\s+REJECT/);
+  for (const term of ["enforcement_config", "main_config_changed"]) assert.ok(reviewer.includes(term));
+});
