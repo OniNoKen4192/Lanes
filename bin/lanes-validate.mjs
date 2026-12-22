@@ -758,6 +758,21 @@ function resolvedInsideRepo(p, rootReal) {
   return real === rootReal || real.startsWith(rootReal + "/");
 }
 
+// Path hygiene for one Touch or Revert entry (§6): it stays inside the tree
+// and outside every submodule. Returns the normalized path.
+function checkTreePath(table, entry, rootReal, submodules) {
+  const p = normalizePath(entry);
+  if (path.isAbsolute(p) || p.includes(":") || /(^|\/)\.\.(\/|$)/.test(p)) {
+    gateFail("security_gate", `${table} path escapes the repo: ${entry}`);
+  }
+  const sub = matchAny(submodules, p);
+  if (sub) gateFail("security_gate", `${table} path is inside submodule '${sub}': ${entry}`);
+  if (!resolvedInsideRepo(p, rootReal)) {
+    gateFail("security_gate", `${table} path resolves outside the repo (symlink escape or unresolvable): ${entry}`);
+  }
+  return p;
+}
+
 function runGate(specPathArg) {
   if (!specPathArg) { console.error("gate: --spec <path> required"); process.exit(1); }
   try { assertStillWorktree(); } catch (err) { gateFail("baseline_root", String(err.message || err)); }
@@ -921,15 +936,7 @@ function runGate(specPathArg) {
   // Security gate + path hygiene on every Touch path (§3.1 check 5, §6).
   const submodules = submodulePaths();
   for (const t of spec.touch) {
-    const p = normalizePath(t);
-    if (path.isAbsolute(p) || p.includes(":") || /(^|\/)\.\.(\/|$)/.test(p)) {
-      gateFail("security_gate", `Touch path escapes the repo: ${t}`);
-    }
-    const sub = matchAny(submodules, p);
-    if (sub) gateFail("security_gate", `Touch path is inside submodule '${sub}': ${t}`);
-    if (!resolvedInsideRepo(p, rootReal)) {
-      gateFail("security_gate", `Touch path resolves outside the repo (symlink escape or unresolvable): ${t}`);
-    }
+    const p = checkTreePath("Touch", t, rootReal, submodules);
     for (const [list, patterns] of [["security_routed", config.routing.security_routed], ["do_not_touch", config.routing.do_not_touch]]) {
       const hit = matchAny(patterns, p);
       if (hit) {
@@ -939,6 +946,10 @@ function runGate(specPathArg) {
       }
     }
   }
+
+  // Revert paths get the same hygiene on every gate: a link can be planted
+  // between gates, and restoring through it would write outside the tree.
+  for (const entry of spec.revert) checkTreePath("Revert", entry, rootReal, submodules);
 
   // Revert (fix-round design §5.2): each path is out of scope in the
   // cumulative audit right now. A repeat gate skips this, since the file may

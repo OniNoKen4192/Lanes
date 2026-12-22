@@ -872,7 +872,11 @@ test("revert 27: re-gating a delta whose revert is done still passes", (t) => {
   h.write("src/extra.js", "x\n");
   passes(h.delta(1, { touch: [], revert: ["src/extra.js"] }));
   fs.rmSync(path.join(h.wt, "src/extra.js"));
-  passes(h.gate("docs/tasks/T2.fix-1.md"));
+  const before = h.recordText();
+  const g = h.gate("docs/tasks/T2.fix-1.md");
+  passes(g);
+  assert.equal(g.json.fix_round, 1);
+  assert.equal(h.recordText(), before);
 });
 
 test("Revert paths are literal, case-sensitive and never the delta itself", (t) => {
@@ -906,4 +910,36 @@ test("Revert added to a gated original is refused on re-gate", (t) => {
   const h = setup(t);
   h.append(SPEC, REVERT_TABLE);
   refuses(h.gate(), "spec_changed");
+});
+
+// A tracked file whose folder becomes a link out of the tree is still listed
+// by git as changed, so only the path checks keep a Revert inside the tree.
+function linkRevertFolder(h) {
+  fs.mkdirSync(path.join(h.main, "elsewhere"));
+  h.write("elsewhere/a.js", "main's own\n", h.main);
+  linkFolder(h, "src/other", path.join(h.main, "elsewhere"));
+}
+const trackedOther = (fx) => {
+  fs.mkdirSync(path.join(fx.dir, "src", "other"));
+  commitInMain("src/other/a.js", "base\n")(fx);
+};
+
+test("a Revert path through a linked folder is refused on a new round", (t) => {
+  const h = setup(t, { before: trackedOther });
+  linkRevertFolder(h);
+  const before = h.recordText();
+  const g = h.delta(1, { touch: [], revert: ["src/other/a.js"] });
+  refuses(g, "security_gate");
+  assert.match(g.json.reason, /^Revert path resolves outside the repo/);
+  assert.equal(h.recordText(), before);
+});
+
+test("a link planted before a repeat gate of a Revert is refused", (t) => {
+  const h = setup(t, { before: trackedOther });
+  h.append("src/other/a.js", "// out of scope\n");
+  passes(h.delta(1, { touch: [], revert: ["src/other/a.js"] }));
+  linkRevertFolder(h);
+  const before = h.recordText();
+  refuses(h.gate("docs/tasks/T2.fix-1.md"), "security_gate");
+  assert.equal(h.recordText(), before);
 });
