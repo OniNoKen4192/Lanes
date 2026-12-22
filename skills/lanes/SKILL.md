@@ -95,11 +95,12 @@ Once the plan is approved:
    DELEGATE-routed task into the project's `tasks_dir`, validating each
    task's lane against `ROUTING.md` along the way.
 2. **Dispatch order must respect `Depends on`.** Uncommitted specs under
-   `tasks_dir` are fine: `worktree create` copies a task's spec into its
-   worktree, and in the main tree the gate allows pipeline-owned paths
-   and the audit reports them as `allowlisted`. A task worktree exempts
-   only that task's own spec, gated deltas and config copy. Commit specs
-   whenever convenient for history.
+   `tasks_dir` gate and audit fine: `worktree create` copies a task's
+   spec into its worktree, and in the main tree the gate allows
+   pipeline-owned paths and the audit reports them as `allowlisted`. A
+   task worktree exempts only that task's own spec, gated deltas and
+   config copy. But a spec still uncommitted in main makes the APPROVE
+   merge abort (item 3).
 3. For each DELEGATE spec, create its isolation worktree first:
    `node "${CLAUDE_PLUGIN_ROOT}/bin/lanes-validate.mjs" worktree create --spec <spec-path>`
    (per-task worktree at `.lanes/worktrees/<task-id>`, branch
@@ -114,7 +115,10 @@ Once the plan is approved:
    delta files included, then on your working branch
    `git merge refs/heads/lanes/<task-id>` (the full ref: a same-named tag
    would win over the short name), then
-   `… worktree remove --task <task-id>`. On REJECT: the worktree stays
+   `… worktree remove --task <task-id>`. If the merge fails, run
+   `git merge --abort` if one is in progress, park the task (tell the
+   human) with git's error, and do NOT run `worktree remove`: the work
+   stays committed on `lanes/<task-id>`. On REJECT: the worktree stays
    inspectable; dispose of it with `worktree remove` (add `--force` to
    discard its uncommitted work) when done.
 
@@ -153,7 +157,7 @@ Once the plan is approved:
 6. **Automation (trust ladder).** All of the above assumes
    `automation.level: "manual"` (or no `automation` block) — every
    handoff is yours. At `"verdicts"`, handle reviewer verdicts
-   unattended: APPROVE → commit in the worktree, merge, remove; FIX →
+   unattended: APPROVE → commit, merge, remove, as in item 3; FIX →
    item 3's delta steps, up to
    `automation.max_fix_rounds` rounds, then park for the human; REJECT
    → always stop for the human. At `"roundabout"`, run

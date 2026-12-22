@@ -58,9 +58,10 @@ immutable-spec amendments apply to every dispatch exactly as always.
    `node "${CLAUDE_PLUGIN_ROOT}/bin/lanes-validate.mjs" worktree create --stream integration --base <base-commit>`.
    Run streams concurrently, each set up with
    `… worktree create --stream <id> --base <base-commit>` — except a
-   stream with depends-on, which is based on `highway/integration`
-   AFTER all its dependencies have merged; until then it waits, and it
-   parks if any dependency parks or lands partial. Within a stream,
+   stream with depends-on, which is created with
+   `--base refs/heads/highway/integration` AFTER all its dependencies
+   have merged; until then it waits, and it parks if any dependency
+   parks or lands partial. Within a stream,
    walk its Task/Lane Map serially in dependency order exactly as
    `/lanes-run` does — including its FIX rounds section (the delta goes
    in the task worktree, never the stream worktree or main) and its
@@ -77,12 +78,16 @@ immutable-spec amendments apply to every dispatch exactly as always.
      (or `routing.security_routed`) parks the same way —
      attention-matched and security-routed work never runs unattended.
    - **Task worktrees cut from the stream branch:**
-     `… worktree create --spec <spec-path> --base highway/<id>`; an
+     `… worktree create --spec <spec-path> --base refs/heads/highway/<id>`
+     (the full ref: a same-named tag would become the baseline); an
      APPROVE commits in the task worktree (delta files included), runs
      `git merge refs/heads/lanes/<task-id>` inside the stream worktree,
      so it lands on the STREAM branch (the full ref: a same-named tag
      would win over the short name), then
-     `… worktree remove --task <task-id>`.
+     `… worktree remove --task <task-id>`. If that merge fails, run
+     `git merge --abort` if one is in progress, park the task with git's
+     error, and do NOT remove its worktree; the work stays committed on
+     `lanes/<task-id>`.
    - **KEEP tasks run inline in the stream worktree** via the normal
      superpowers loop. DELEGATE implementers for DIFFERENT streams may
      run concurrently as background agents; within one stream dispatch

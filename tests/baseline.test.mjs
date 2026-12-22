@@ -480,6 +480,45 @@ test("24: a first gate off the task branch is head_moved", (t) => {
   assert.ok(!fs.existsSync(path.join(h.main, ".lanes", "state", "T2.json")));
 });
 
+// Runs the message's own commands, so a wrong order or a missing step fails.
+for (const [name, leave] of [
+  ["another branch", (h) => h.git("switch", "-q", "-c", "other")],
+  ["a detached HEAD", (h) => h.git("switch", "-q", "--detach")],
+]) {
+  test(`24b: the head_moved commands recover work committed on ${name}`, (t) => {
+    const h = setup(t);
+    leave(h);
+    h.append("src/lib/thing.js", "// work\n");
+    h.git("commit", "-qm", "work", "--", "src/lib/thing.js");
+    const base = h.record().base_sha;
+    const refs = () => h.git("for-each-ref", "refs/heads");
+    const before = refs();
+    const g = h.gate();
+    refuses(g, "head_moved");
+    const commands = [...g.json.reason.matchAll(/'git ([^']+)'/g)].map((m) => m[1]);
+    assert.deepEqual(commands,
+      ["switch --detach", `reset --soft ${base}`, "switch lanes/T2", `reset --soft ${base}`], g.json.reason);
+    for (const c of commands) h.git(...c.split(" "));
+    const again = h.gate();
+    passes(again);
+    assert.deepEqual(again.json.carried, ["src/lib/thing.js"]);
+    assert.equal(refs(), before);
+  });
+}
+
+test("24c: without a worktree head_moved gives no reset command", (t) => {
+  const fx = makeFixtureRepo();
+  t.after(() => fx.cleanup());
+  fs.writeFileSync(path.join(fx.dir, SPEC), T2_SPEC);
+  passes(validate(fx.dir, "gate", "--spec", SPEC));
+  fs.appendFileSync(path.join(fx.dir, "src/lib/thing.js"), "// work\n");
+  fx.git("commit", "-qm", "work", "--", "src/lib/thing.js");
+  const g = validate(fx.dir, "gate", "--spec", SPEC);
+  refuses(g, "head_moved");
+  assert.ok(!g.json.reason.includes("git reset"), g.json.reason);
+  assert.ok(g.json.reason.includes("worktree create"), g.json.reason);
+});
+
 for (const [name, lose] of [
   ["deleted", (h) => h.git("update-ref", "-d", "refs/heads/lanes/T2")],
   ["renamed", (h) => h.git("branch", "-m", "lanes/T2", "elsewhere")],

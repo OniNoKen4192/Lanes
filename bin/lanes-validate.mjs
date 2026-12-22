@@ -844,14 +844,18 @@ function runGate(specPathArg) {
     }
     if (own && !onTaskBranch(spec.taskId)) {
       gateFail("head_moved",
-        `HEAD is not on lanes/${spec.taskId}, the branch that gets merged — park the task; a human runs `
-        + `'git switch lanes/${spec.taskId}', then, if HEAD has moved from the baseline ${baseline.base_sha}, `
-        + `'git reset --soft ${baseline.base_sha}'`);
+        `HEAD is not on lanes/${spec.taskId}, the branch that gets merged — park the task; a human runs, `
+        + "in this worktree and in this order: 'git switch --detach', "
+        + `'git reset --soft ${baseline.base_sha}', 'git switch lanes/${spec.taskId}', `
+        + `'git reset --soft ${baseline.base_sha}' — this keeps the work and moves no other branch`);
     }
     if (git("rev-parse", "HEAD") !== baseline.base_sha) {
       gateFail("head_moved",
-        `HEAD has moved from the baseline ${baseline.base_sha} — park the task; a human runs `
-        + `'git reset --soft ${baseline.base_sha}', which keeps the work where the audit can see it`);
+        `HEAD has moved from the baseline ${baseline.base_sha} — park the task; `
+        + (own
+          ? `a human runs 'git reset --soft ${baseline.base_sha}', which keeps the work where the audit can see it`
+          : "this is not a task worktree, so a reset would rewrite your own branch; start the task over with "
+            + `'worktree create --spec ${baseline.spec_path}'`));
     }
     if (mainConfigSha() !== baseline.config_sha256 || !treeConfigMatches(root, baseline.config_sha256)) {
       gateFail("config_changed",

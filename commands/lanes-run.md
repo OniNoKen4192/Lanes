@@ -50,7 +50,10 @@ immutable-spec amendments all apply to every dispatch exactly as always.
        included, then in the main tree, on the working branch,
        `git merge refs/heads/lanes/<task-id>` (the full ref: a same-named
        tag would win over the short name), `worktree remove --task
-       <task-id>`, record the merge commit for the run report.
+       <task-id>`, record the merge commit for the run report. If the
+       merge fails, run `git merge --abort` if one is in progress, park
+       the task with git's error as the reason, and do NOT run `worktree
+       remove`: the work stays committed on `lanes/<task-id>`.
      - **FIX** → follow FIX rounds below, up to
        `automation.max_fix_rounds` rounds total; when the cap is
        reached, park the task.

@@ -153,7 +153,9 @@ commands below are what Claude runs on your behalf.
    merge the task branch (`git merge refs/heads/lanes/<task-id>` — the
    full name, because a tag with the same short name would win), remove
    the worktree, next task. FIX → a FIX round (below). REJECT → it's
-   yours now.
+   yours now. A task spec still uncommitted in your main tree gates and
+   audits fine but makes that merge abort; the work stays committed on
+   `lanes/<task-id>`, so don't remove the worktree.
 
 **FIX rounds.** The reviewer writes a *delta*: a short spec stating only
 what is wrong. Claude saves it in the task's worktree, not your main
@@ -227,7 +229,8 @@ roundabout` sets one. Every write is schema-validated before it lands;
 a refused value leaves the file untouched.
 
 Change settings between runs. Any change to `.lanes/config.json` stops
-in-flight tasks until you restore it or start them over.
+in-flight tasks until the exact file is restored (for example from git)
+or you start them over. Setting the old value back may not be enough.
 
 ## The roundabout: `/lanes-run <plan>`
 
@@ -348,11 +351,16 @@ message is the troubleshooting guide. The common ones:
   worktree", don't commit: see that entry.
 - **Gate: "HEAD has moved from the baseline" or "HEAD is not on
   lanes/…"** (`head_moved`). Something committed or switched branches in
-  the task's tree. Run the git commands the message names, in that tree,
-  yourself; the reset keeps the work.
-- **Gate: ".lanes/config.json differs from …"** (`config_changed`). Put
-  the config back as it was when the task was first dispatched. (If the
-  message says "the main repo's", start the task over instead.)
+  the task's tree. If the task has its own worktree, run the git commands
+  the message names yourself, inside that worktree, in the order given;
+  for a dispatched task they keep the work. Without a worktree, that tree
+  is your own branch: don't reset it — start the task over (below).
+- **Gate: ".lanes/config.json differs from …"** (`config_changed`). Both
+  your main tree's copy and the task worktree's (if it has one) must match
+  the file the task was first dispatched with. Restore whichever changed,
+  exactly (for example from git); setting the old value back may not be
+  enough. Otherwise start the task over. (If the message says "the main
+  repo's", start it over.)
 - **Gate: "FIX rounds need a worktree"** (`fix_round`). The task ran in a
   shared tree, where its work can't be told from yours. Finish the fix by
   hand, or set the changes aside (not the spec) and start the task over.
