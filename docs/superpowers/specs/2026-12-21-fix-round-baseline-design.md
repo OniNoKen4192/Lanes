@@ -121,6 +121,15 @@ The task parks. The message names the base and the human's recovery command,
 `git reset --soft <base_sha>`, which keeps the work and lets the next audit
 see it. Agents and controllers don't run this themselves.
 
+If HEAD is off the task branch, switching back first would leave work committed
+elsewhere behind. The message then gives four commands, in order:
+`git switch --detach`, `git reset --soft <base_sha>`,
+`git switch lanes/<task-id>`, `git reset --soft <base_sha>`. They keep the
+work and move no branch but the task's own.
+
+Without a worktree, a reset would rewrite the human's own branch, so the message
+gives no reset command and points to `worktree create` (§8).
+
 The reviewer's rule for a delegate commit therefore changes from "FIX at
 minimum" to REJECT, since a FIX could no longer be dispatched.
 
@@ -200,7 +209,8 @@ normal runs stay clean.
 
 **Decided (Ken, 2026-12-21):** the hash covers the whole file. Changing any
 setting mid-task, even with `/lanes-config`, stops in-flight tasks until the
-config is restored or the task is restarted. That is acceptable because config
+exact file is restored or the task is restarted. Setting the old value back may
+not restore it, since a write reformats the file. That is acceptable because config
 is set at the start of a project, not while tasks are in flight.
 
 ### 6.3 Specs and the allowlist
