@@ -161,6 +161,8 @@ their state at `base_sha` (decided: Ken, 2026-12-21):
   Forbidden paths are not eligible; those remain a REJECT.
 - This check is skipped on a repeat gate of the same delta. Otherwise,
   failover would be refused when Codex had already reverted the file.
+- Revert paths get the same path checks as Touch, on every gate. A path that
+  leads through a link out of the tree is refused as `security_gate`.
 - Touch may be empty if Revert is not.
 - It grants no scope. A file that isn't fully restored is still flagged.
 

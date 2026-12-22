@@ -852,6 +852,7 @@ Run: `node --test --test-name-pattern="^fix rounds" tests/conformance.test.mjs`
 
 - `lanes-run.md` FIX step: write the reviewer's delta verbatim to `<worktree>/<tasks_dir>/<task-id>.fix-<n>.md`, with no copy in main. Dispatch the implementer with it and the same worktree, then the reviewer with the original, the delta and the report. Never commit between rounds. A gate refusal of `head_moved`, `config_changed` or `spec_changed` parks the task with the reason.
 - `lanes-run.md` APPROVE step: the commit includes the delta files.
+- Don't run `attention` on a delta: its Touch is a subset already checked, and `attention` refuses an empty Touch. Say so in the FIX step.
 - Every documented merge of a task or stream branch, in `lanes-run.md`, `lanes-highway.md` and `SKILL.md`, uses the full ref: `git merge refs/heads/lanes/<task-id>`, `git merge refs/heads/highway/<id>`. Say why once: a same-named tag would win over the short name. Leave the human's final `git merge highway/integration` line as it is; a conformance test pins it.
 - `lanes-run.md` failover: re-dispatch the current spec (original or delta). Partial work stays in place; the gate reports it as `carried`. Run the audit "from inside the task worktree".
 - `lanes-highway.md`: point its failover text at the same rules, and say deltas go in the task worktree.
