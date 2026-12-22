@@ -65,6 +65,12 @@ Otherwise a delegate could change the Task ID in its worktree's spec and get a
 fresh baseline. Stream worktrees are covered too: highway tasks are always
 gated in their own task worktrees.
 
+A tree at `<main>/.lanes/worktrees/<name>` must also still belong to the
+repository at `<main>`. If its `.git` has been replaced so that it resolves to
+another repository, gate (`baseline_root`) and audit both refuse, whether they
+are called from main or from inside that tree. Otherwise the delegate's own
+tree would stand in for main's config, spec and records.
+
 ### 4.1 First gate (no record)
 
 As today, including the clean-tree check, plus:
@@ -173,6 +179,10 @@ audit runs from main and reports `clean` for a worktree it never looked at
 - **Main:** if main's copy differs, the audit sets `main_config_changed: true`
   and the verdict is `violations`.
 
+- **Case variants:** a changed path that equals `.lanes/config.json` only when
+  case is ignored is `enforcement_config` too, on every platform. On Windows
+  and macOS it would overwrite the real config after a merge.
+
 This runs before the allowlist and overrides Touch. The copy that
 `worktree create` makes of main's uncommitted config matches the hash, so
 normal runs stay clean.
@@ -187,7 +197,8 @@ is set at the start of a project, not while tasks are in flight.
 - `spec_modified` is also true if main's copy of the original changed, or if
   any gated delta is missing or changed.
 - In a task's own worktree, the allowlist shrinks to the original spec, gated
-  deltas and the unmodified config. Sibling specs, plans, the ledger and other
+  deltas and the unmodified config, compared as exact, case-sensitive paths.
+  Sibling specs, plans, the ledger and other
   `.lanes` files become `out_of_scope`.
 - Elsewhere the current allowlist stays, except for the config check.
 
