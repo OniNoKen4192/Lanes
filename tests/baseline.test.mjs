@@ -231,6 +231,17 @@ test("re-gating from a different tree is refused", (t) => {
   refuses(h.gate(SPEC, h.main), "baseline_root");
 });
 
+test("a task worktree refuses another task ID, so no fresh baseline", (t) => {
+  const h = setup(t);
+  const before = h.recordText();
+  h.write("src/extra.js", "x\n");
+  h.git("add", "src/extra.js"); h.git("commit", "-qm", "delegate");
+  h.write(SPEC, T2_SPEC.replace("**Task ID**: T2", "**Task ID**: T9"));
+  refuses(h.gate(), "baseline_root");
+  assert.ok(!fs.existsSync(path.join(h.main, ".lanes", "state", "T9.json")));
+  assert.equal(h.recordText(), before);
+});
+
 test("32: without a worktree, carried work is refused and the message says why", (t) => {
   const h = setup(t, { gate: false });
   passes(h.gate("docs/tasks/T1.md", h.main));

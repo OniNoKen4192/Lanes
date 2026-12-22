@@ -640,9 +640,17 @@ function runGate(specPathArg) {
       `spec ${spec.taskId} is 'Model hint: keep' — security-routed work must go to a KEEP implementer, never DELEGATE`);
   }
 
+  // A task worktree gates only its own ID, checked before the record
+  // lookup: the delegate can write the spec, and a changed Task ID would
+  // otherwise earn a fresh baseline (fix-round design §4).
+  const own = isOwnWorktree(root, spec.taskId);
+  if (!own && treePathKey(path.posix.dirname(treeRootRel(root))) === treePathKey(".lanes/worktrees")) {
+    gateFail("baseline_root",
+      `the worktree '${treeRootRel(root)}' may gate only the task it is named for, not ${spec.taskId}`);
+  }
+
   let baseline;
   try { baseline = readBaseline(spec.taskId); } catch (err) { gateFail("baseline_record", String(err.message || err)); }
-  const own = isOwnWorktree(root, spec.taskId);
 
   if (baseline) {
     // Re-gate (fix-round design §4.2): same tree, HEAD, config and
