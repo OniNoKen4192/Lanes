@@ -59,6 +59,12 @@ everything after is judged against it.**
 **Own worktree** means the gate runs in the linked worktree at
 `.lanes/worktrees/<task-id>`, for that same task ID.
 
+A tree at `.lanes/worktrees/<name>` may gate only the task named `<name>`. Any
+other task ID is refused as `baseline_root`, before the record is looked up.
+Otherwise a delegate could change the Task ID in its worktree's spec and get a
+fresh baseline. Stream worktrees are covered too: highway tasks are always
+gated in their own task worktrees.
+
 ### 4.1 First gate (no record)
 
 As today, including the clean-tree check, plus:

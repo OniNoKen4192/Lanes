@@ -560,7 +560,7 @@ test("31: a delta without a worktree is refused, even on a clean tree", (t) => {
 
 test("31b: the user's own linked worktree gates once but takes no deltas", (t) => {
   const h = setup(t, { gate: false });
-  const own = path.join(h.main, ".lanes", "worktrees", "session");
+  const own = path.join(h.main, ".worktrees", "session"); // not under .lanes/worktrees: those gate only their own task
   execFileSync("git", ["-C", h.main, "worktree", "add", "-q", "-b", "session", own]);
   passes(h.gate("docs/tasks/T1.md", own));
   h.write("docs/tasks/T1.fix-1.md", deltaSpec(1).replace("**: T2", "**: T1"), own);
