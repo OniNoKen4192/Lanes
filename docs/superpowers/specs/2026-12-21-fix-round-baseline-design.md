@@ -204,6 +204,9 @@ is set at the start of a project, not while tasks are in flight.
 
 - `spec_modified` is also true if main's copy of the original changed, or if
   any gated delta is missing or changed.
+- Specs get the same file checks as the config: a non-regular file counts as
+  changed, and a staged version must match the recorded hash or, for the
+  original, the version at `base_sha`.
 - In a task's own worktree, the allowlist shrinks to the original spec, gated
   deltas and the unmodified config, compared as exact, case-sensitive paths.
   Sibling specs, plans, the ledger and other
@@ -273,6 +276,10 @@ removed.
 | `templates/TEMPLATE.md` | Delta format: Fix round, Touch subset, Revert |
 | `commands/lanes-config.md` | Note that a change stops in-flight tasks |
 | `docs/USER-GUIDE.md` | FIX rounds, mid-task config changes, upgrade note |
+
+Merge steps in the run, highway and skill files name branches in full:
+`refs/heads/lanes/<task-id>` and `refs/heads/highway/<id>`. A tag with the
+branch's short name would otherwise win, and could carry an unaudited commit.
 
 In a FIX round, the reviewer reruns both the original's acceptance command and
 the delta's. Deltas set `Depends on: none`, since the original's dependencies
