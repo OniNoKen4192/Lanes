@@ -490,8 +490,10 @@ function diffPathsZ(out) {
   return paths;
 }
 
-function sha256(buf) {
-  return createHash("sha256").update(buf).digest("hex");
+// SHA-256 of a spec or config with CRLF read as LF — the same rule
+// syncIn applies, so an autocrlf checkout is never a change.
+function eolHash(text) {
+  return createHash("sha256").update(text.replaceAll("\r\n", "\n")).digest("hex");
 }
 
 // The repo root that owns .lanes/state: in a linked worktree, the MAIN
@@ -500,6 +502,81 @@ function sha256(buf) {
 // spec 2026-07-25-worktree-isolation §2).
 function mainRepoRoot() {
   return path.resolve(git("rev-parse", "--git-common-dir"), "..");
+}
+
+// ---------------------------------------------------------------- baseline
+
+// One baseline per task: the first gate creates the record, nothing
+// overwrites it, and everything after is judged against it (design spec
+// 2026-12-21-fix-round-baseline §3-§4).
+
+function statePathFor(taskId) {
+  return path.join(mainRepoRoot(), ".lanes", "state", `${taskId}.json`);
+}
+
+// null when the task has no record. A record that cannot be trusted
+// throws — it is never treated as absent.
+function readBaseline(taskId) {
+  const statePath = statePathFor(taskId);
+  const refuse = (why) => {
+    throw new Error(`baseline record ${statePath} ${why} — recreate the worktree: `
+      + `'worktree remove --task ${taskId}', then 'worktree create --spec <path>'`);
+  };
+  let record;
+  try {
+    record = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  } catch (err) {
+    if (err.code === "ENOENT") return null;
+    refuse("is unreadable");
+  }
+  if (record?.state_version !== 2) refuse("is not state_version 2");
+  // Exact match: a case-insensitive filesystem hands T2's file to t2.
+  if (record.task !== taskId) refuse(`belongs to task '${record.task}', not '${taskId}'`);
+  return record;
+}
+
+// Tree paths compare by their real on-disk form; only win32 folds case.
+function treePathKey(p) {
+  const key = normalizePath(p);
+  return process.platform === "win32" ? key.toLowerCase() : key;
+}
+
+// A tree's root relative to the main repo root, "." for the main tree.
+function treeRootRel(root) {
+  const rel = path.relative(fs.realpathSync.native(mainRepoRoot()), fs.realpathSync.native(root));
+  return normalizePath(rel) || ".";
+}
+
+function isOwnWorktree(root, taskId) {
+  return treePathKey(treeRootRel(root)) === treePathKey(`.lanes/worktrees/${taskId}`);
+}
+
+// False when the tree's config is missing, not a regular file, or differs.
+function treeConfigMatches(root, sha) {
+  const p = path.join(root, ".lanes", "config.json");
+  try {
+    return fs.lstatSync(p).isFile() && eolHash(fs.readFileSync(p, "utf8")) === sha;
+  } catch {
+    return false;
+  }
+}
+
+function mainConfigSha() {
+  return eolHash(fs.readFileSync(path.join(mainRepoRoot(), ".lanes", "config.json"), "utf8"));
+}
+
+// Has the original spec's body changed? The tree must still hold it;
+// main's copy counts only if there is one.
+function originalSpecDrift(state, root) {
+  const drifted = (p) => eolHash(specBody(fs.readFileSync(p, "utf8"))) !== state.spec_sha256;
+  const inTree = path.join(root, state.spec_path);
+  const inMain = path.join(mainRepoRoot(), state.spec_path);
+  return !fs.existsSync(inTree) || drifted(inTree) || (fs.existsSync(inMain) && drifted(inMain));
+}
+
+// The paths a task's own worktree may carry that are not its work.
+function ownAllowlist(state) {
+  return [state.spec_path, ".lanes/config.json", ...state.fix_rounds.map((r) => r.path)];
 }
 
 function submodulePaths() {
@@ -563,16 +640,53 @@ function runGate(specPathArg) {
       `spec ${spec.taskId} is 'Model hint: keep' — security-routed work must go to a KEEP implementer, never DELEGATE`);
   }
 
-  // Clean baseline except pipeline allowlist (§3.1 check 2, §2 decision 3).
-  const allowlist = [".lanes", config.pipeline.tasks_dir, config.pipeline.plans_dir, config.pipeline.ledger];
-  const dirty = [];
-  for (const p of statusPathsZ(gitz("status", "--porcelain", "-z", "--untracked-files=all"))) {
-    if (!matchAny(allowlist, p)) dirty.push(p);
+  let baseline;
+  try { baseline = readBaseline(spec.taskId); } catch (err) { gateFail("baseline_record", String(err.message || err)); }
+  const own = isOwnWorktree(root, spec.taskId);
+
+  if (baseline) {
+    // Re-gate (fix-round design §4.2): same tree, HEAD, config and
+    // contract as the first gate. Nothing here writes the record.
+    if (treePathKey(treeRootRel(root)) !== treePathKey(baseline.root)) {
+      gateFail("baseline_root",
+        `task ${spec.taskId} was first gated in '${baseline.root}' — gate it from that tree`);
+    }
+    if (git("rev-parse", "HEAD") !== baseline.base_sha) {
+      gateFail("head_moved",
+        `HEAD has moved from the baseline ${baseline.base_sha} — park the task; a human runs `
+        + `'git reset --soft ${baseline.base_sha}', which keeps the work where the audit can see it`);
+    }
+    if (mainConfigSha() !== baseline.config_sha256 || !treeConfigMatches(root, baseline.config_sha256)) {
+      gateFail("config_changed",
+        ".lanes/config.json differs from the one this task was first gated with — restore it, or recreate the worktree");
+    }
+    if (originalSpecDrift(baseline, root)) {
+      gateFail("spec_changed",
+        `the original spec ${baseline.spec_path} changed or is missing since the first gate`);
+    }
+    if (treePathKey(fs.realpathSync.native(specPath)) !== treePathKey(fs.realpathSync.native(baseline.spec_path))) {
+      gateFail("spec", `task ${spec.taskId} was first gated with ${baseline.spec_path}, not ${specPath}`);
+    }
+  } else if (treeRootRel(root) !== "." && !treeConfigMatches(root, mainConfigSha())) {
+    gateFail("config_changed",
+      "this tree's .lanes/config.json differs from the main repo's — recreate the worktree");
   }
-  if (dirty.length) {
-    gateFail("clean_baseline",
-      "working tree is not clean — commit or stash these before dispatching so every post-task diff is attributable to the delegate",
-      { dirty });
+
+  // Uncommitted work. In the task's own worktree a first gate allows only
+  // what 'worktree create' puts there, and a re-gate carries anything.
+  // Elsewhere: clean except the pipeline allowlist (§3.1 check 2, §2 decision 3).
+  const uncommitted = statusPathsZ(gitz("status", "--porcelain", "-z", "--untracked-files=all"));
+  if (!(own && baseline)) {
+    const allowlist = own
+      ? [specPath, ".lanes/config.json"]
+      : [".lanes", config.pipeline.tasks_dir, config.pipeline.plans_dir, config.pipeline.ledger];
+    const dirty = uncommitted.filter((p) => !matchAny(allowlist, p));
+    if (dirty.length) {
+      gateFail("clean_baseline",
+        "working tree is not clean — commit or stash these before dispatching so every post-task diff is attributable to the delegate"
+        + (baseline ? `. FIX rounds need a worktree: 'worktree create --spec ${specPath}'` : ""),
+        { dirty });
+    }
   }
 
   // Security gate + path hygiene on every Touch path (§3.1 check 5, §6).
@@ -597,23 +711,30 @@ function runGate(specPathArg) {
     }
   }
 
-  // Record the baseline (§5). The filename is the ID verbatim — safe
-  // because SAFE_ID was enforced above.
-  const taskFile = spec.taskId;
-  const state = {
+  // Record the baseline (§5), once. The filename is the ID verbatim —
+  // safe because SAFE_ID was enforced above. "wx" so that even a race
+  // cannot replace a record.
+  const state = baseline ?? {
+    state_version: 2,
     task: spec.taskId,
     spec_path: specPath,
-    spec_sha256: sha256(specBody(specText)),
-    spec_appendix_sha256: sha256(specAppendix(specText)),
+    spec_sha256: eolHash(specBody(specText)),
+    spec_appendix_sha256: eolHash(specAppendix(specText)),
     touch: spec.touch.map(normalizePath),
     base_sha: git("rev-parse", "HEAD"),
+    root: treeRootRel(root),
+    config_sha256: mainConfigSha(),
     dispatched_at: new Date().toISOString(),
+    fix_rounds: [],
   };
-  const stateDir = path.join(mainRepoRoot(), ".lanes", "state");
-  fs.mkdirSync(stateDir, { recursive: true });
-  const statePath = path.join(stateDir, `${taskFile}.json`);
-  fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + "\n");
-  console.log(JSON.stringify({ ok: true, task: spec.taskId, base_sha: state.base_sha, state_path: statePath }));
+  const statePath = statePathFor(spec.taskId);
+  if (!baseline) {
+    fs.mkdirSync(path.dirname(statePath), { recursive: true });
+    fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + "\n", { flag: "wx" });
+  }
+  const carried = own ? uncommitted.filter((p) => !matchAny(ownAllowlist(state), p)).sort() : [];
+  console.log(JSON.stringify({ ok: true, task: spec.taskId, base_sha: state.base_sha, state_path: statePath,
+    regate: Boolean(baseline), fix_round: 0, carried }));
 }
 
 // ---------------------------------------------------------------- audit
@@ -628,18 +749,13 @@ function runAudit(taskIdArg) {
   process.chdir(root);
   const config = loadConfig(mainRepoRoot());
 
-  const statePath = path.join(mainRepoRoot(), ".lanes", "state", `${taskIdArg}.json`);
-  if (!fs.existsSync(statePath)) {
-    console.log(JSON.stringify({ task: taskIdArg, verdict: "violations",
-      error: `no baseline state at ${statePath} — was this task dispatched through the gate?` }));
+  const refuse = (error) => {
+    console.log(JSON.stringify({ task: taskIdArg, verdict: "violations", error }));
     process.exit(2);
-  }
-  const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
-  if (!Array.isArray(state.touch)) {
-    console.log(JSON.stringify({ task: state.task, verdict: "violations",
-      error: "state file has no touch snapshot — re-run gate (state predates it or was tampered)" }));
-    process.exit(2);
-  }
+  };
+  let state;
+  try { state = readBaseline(taskIdArg); } catch (err) { refuse(String(err.message || err)); }
+  if (!state) refuse(`no baseline state at ${statePathFor(taskIdArg)} — was this task dispatched through the gate?`);
   const specText = fs.readFileSync(state.spec_path, "utf8");
 
   // All four surfaces (§3.2): committed, staged, unstaged, untracked.
@@ -656,8 +772,8 @@ function runAudit(taskIdArg) {
   const report = {
     task: state.task,
     base_sha: state.base_sha,
-    spec_modified: sha256(specBody(specText)) !== state.spec_sha256,
-    spec_appendix_modified: sha256(specAppendix(specText)) !== (state.spec_appendix_sha256 ?? sha256("")),
+    spec_modified: eolHash(specBody(specText)) !== state.spec_sha256,
+    spec_appendix_modified: eolHash(specAppendix(specText)) !== state.spec_appendix_sha256,
     commits_past_base: git("rev-list", `${state.base_sha}..HEAD`).split("\n").filter(Boolean),
     in_scope: [], out_of_scope: [], forbidden: [], allowlisted: [],
   };

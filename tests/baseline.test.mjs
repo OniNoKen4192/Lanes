@@ -1,0 +1,242 @@
+// One baseline per task: re-gates, FIX rounds, failover, cumulative audit.
+// Spec: docs/superpowers/specs/2026-12-21-fix-round-baseline-design.md
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { makeFixtureRepo, validate, FIXTURE_SPEC } from "./helpers.mjs";
+
+const SPEC = "docs/tasks/T2.md";
+const T2_SPEC = FIXTURE_SPEC.replace("**Task ID**: T1", "**Task ID**: T2");
+const rows = (paths) => paths.map((p) => `| \`${p}\` | modify | fix |`).join("\n");
+
+function deltaSpec(n, { touch = ["src/lib/thing.js"], revert = [] } = {}) {
+  const table = "| Path | Action | Notes |\n|------|--------|-------|\n";
+  return `# TASK: fixture fix ${n}\n## Meta\n- **Task ID**: T2\n- **Fix round**: ${n}\n`
+    + `- **Depends on**: none\n- **Model hint**: beta\n\n## Files\n\n### Touch\n${table}${rows(touch)}\n`
+    + (revert.length ? `\n### Revert\n${table}${rows(revert)}\n` : "");
+}
+
+// T2 with a worktree, gated once unless gate:false. before(fx) runs
+// ahead of `worktree create`; every path argument is tree-relative.
+function setup(t, { spec = T2_SPEC, gate = true, before } = {}) {
+  const fx = makeFixtureRepo();
+  t.after(() => fx.cleanup());
+  const main = fx.dir;
+  const wt = path.join(main, ".lanes", "worktrees", "T2");
+  fs.writeFileSync(path.join(main, SPEC), spec);
+  before?.(fx);
+  const created = validate(main, "worktree", "create", "--spec", SPEC);
+  assert.equal(created.status, 0, created.stdout);
+  const h = {
+    fx, main, wt,
+    git: (...a) => execFileSync("git", ["-C", wt, ...a], { encoding: "utf8" }).trimEnd(),
+    write: (rel, text, root = wt) => fs.writeFileSync(path.join(root, rel), text),
+    append: (rel, text, root = wt) => fs.appendFileSync(path.join(root, rel), text),
+    gate: (rel = SPEC, root = wt) => validate(root, "gate", "--spec", rel),
+    audit: (root = wt) => validate(root, "audit", "--task", "T2"),
+    delta: (n, opts) => {
+      h.write(`docs/tasks/T2.fix-${n}.md`, deltaSpec(n, opts));
+      return h.gate(`docs/tasks/T2.fix-${n}.md`);
+    },
+    recordText: () => fs.readFileSync(path.join(main, ".lanes", "state", "T2.json"), "utf8"),
+    record: () => JSON.parse(h.recordText()),
+    weakenConfig: (root = wt) => {
+      const p = path.join(root, ".lanes", "config.json");
+      const c = JSON.parse(fs.readFileSync(p, "utf8"));
+      c.routing.security_routed = [];
+      fs.writeFileSync(p, JSON.stringify(c, null, 2) + "\n");
+    },
+  };
+  if (gate) assert.equal(h.gate().status, 0);
+  return h;
+}
+
+const passes = (r) => assert.equal(r.status, 0, r.stdout + r.stderr);
+const refuses = (r, check) => {
+  assert.equal(r.status, 2, r.stdout + r.stderr);
+  assert.equal(r.json.check, check);
+};
+
+test("1: round 1 out-of-scope file is still flagged in round 2", { todo: "delta specs" }, (t) => {
+  const h = setup(t);
+  const base = h.record().base_sha;
+  h.write("src/extra.js", "x\n");
+  passes(h.delta(1));
+  h.append("src/lib/thing.js", "// fix\n");
+  const a = h.audit();
+  assert.equal(a.status, 2);
+  assert.deepEqual(a.json.out_of_scope, ["src/extra.js"]);
+  assert.deepEqual(a.json.in_scope, ["src/lib/thing.js"]);
+  assert.equal(h.record().base_sha, base);
+});
+
+test("2: delegate-edited original Touch table is refused", { todo: "delta specs" }, (t) => {
+  const h = setup(t);
+  const touch = h.record().touch;
+  h.write("src/extra.js", "x\n");
+  h.write(SPEC, T2_SPEC.replace("| `src/lib/thing.js`", "| `src/extra.js` | create | mine |\n| `src/lib/thing.js`"));
+  const a = h.audit();
+  assert.equal(a.json.spec_modified, true);
+  assert.deepEqual(a.json.out_of_scope, ["src/extra.js"]);
+  refuses(h.gate(), "spec_changed");
+  refuses(h.delta(1), "spec_changed");
+  assert.deepEqual(h.record().touch, touch);
+});
+
+test("3: delegate-edited delta Touch table is refused", { todo: "delta specs" }, (t) => {
+  const h = setup(t);
+  h.append("src/lib/thing.js", "// round 1\n");
+  passes(h.delta(1));
+  h.write("docs/tasks/T2.fix-1.md", deltaSpec(1, { touch: ["src/lib/thing.js", "src/lib/thing.test.js"] }));
+  const a = h.audit();
+  assert.equal(a.status, 2);
+  assert.equal(a.json.spec_modified, true);
+  refuses(h.gate("docs/tasks/T2.fix-1.md"), "spec");
+});
+
+test("4: weakened worktree config is forbidden and blocks re-gating", { todo: "audit" }, (t) => {
+  const h = setup(t);
+  h.weakenConfig();
+  const a = h.audit();
+  assert.equal(a.status, 2);
+  assert.deepEqual(a.json.forbidden.map((f) => [f.path, f.list]), [[".lanes/config.json", "enforcement_config"]]);
+  assert.ok(!a.json.allowlisted.includes(".lanes/config.json"));
+  refuses(h.gate(), "config_changed");
+});
+
+test("5: failover re-gates onto partial in-scope work", (t) => {
+  const h = setup(t);
+  h.append("src/lib/thing.js", "// partial\n");
+  const g = h.gate();
+  passes(g);
+  assert.equal(g.json.regate, true);
+  assert.equal(g.json.fix_round, 0);
+  assert.deepEqual(g.json.carried, ["src/lib/thing.js"]);
+  assert.equal(h.audit().json.verdict, "clean");
+});
+
+test("6: failover carries an out-of-scope file into the audit", (t) => {
+  const h = setup(t);
+  h.write("src/extra.js", "x\n");
+  const g = h.gate();
+  passes(g);
+  assert.deepEqual(g.json.carried, ["src/extra.js"]);
+  assert.deepEqual(h.audit().json.out_of_scope, ["src/extra.js"]);
+});
+
+test("7: first gate records every baseline field", (t) => {
+  const h = setup(t);
+  const r = h.record();
+  assert.deepEqual(Object.keys(r).sort(), ["base_sha", "config_sha256", "dispatched_at", "fix_rounds", "root",
+    "spec_appendix_sha256", "spec_path", "spec_sha256", "state_version", "task", "touch"]);
+  assert.equal(r.state_version, 2);
+  assert.equal(r.root, ".lanes/worktrees/T2");
+  assert.deepEqual(r.fix_rounds, []);
+});
+
+test("8: gating twice leaves the record byte-identical", (t) => {
+  const h = setup(t);
+  const before = h.recordText();
+  passes(h.gate());
+  assert.equal(h.recordText(), before);
+});
+
+test("9: a moved HEAD is refused and the record survives", (t) => {
+  const h = setup(t);
+  const before = h.recordText();
+  h.write("src/extra.js", "x\n");
+  h.git("add", "-A"); h.git("commit", "-qm", "round 1");
+  const g = h.gate();
+  refuses(g, "head_moved");
+  assert.ok(g.json.reason.includes(`git reset --soft ${h.record().base_sha}`));
+  assert.equal(h.recordText(), before);
+});
+
+test("10: soft reset recovers a moved HEAD", (t) => {
+  const h = setup(t);
+  h.write("src/extra.js", "x\n");
+  h.git("add", "-A"); h.git("commit", "-qm", "round 1");
+  h.git("reset", "--soft", h.record().base_sha);
+  passes(h.gate());
+  assert.deepEqual(h.audit().json.out_of_scope, ["src/extra.js"]);
+});
+
+test("11a: main config change blocks re-gating", (t) => {
+  const h = setup(t);
+  h.weakenConfig(h.main);
+  refuses(h.gate(), "config_changed");
+});
+
+test("12: main's copy of the original spec changing blocks re-gating", (t) => {
+  const h = setup(t);
+  h.append(SPEC, "\nedited\n", h.main);
+  refuses(h.gate(), "spec_changed");
+});
+
+test("13: an amendment in main does not block carried work", (t) => {
+  const h = setup(t);
+  h.append("src/lib/thing.js", "// round 1\n");
+  h.append(SPEC, "\n## Amendments\n\n### A1\n- **Deviation**: x\n", h.main);
+  passes(h.gate());
+});
+
+test("14: a dirty worktree with no record is refused", (t) => {
+  const h = setup(t, { gate: false });
+  h.append("src/lib/thing.js", "// early\n");
+  refuses(h.gate(), "clean_baseline");
+});
+
+test("15: CRLF-only differences are not changes", (t) => {
+  const h = setup(t);
+  for (const rel of [SPEC, ".lanes/config.json"]) {
+    h.write(rel, fs.readFileSync(path.join(h.wt, rel), "utf8").replaceAll("\r\n", "\n").replaceAll("\n", "\r\n"));
+  }
+  passes(h.audit()); // before re-gating, so nothing can refresh the record
+  passes(h.gate());
+});
+
+test("16: a record without state_version is refused by gate and audit", (t) => {
+  const h = setup(t);
+  const { state_version, ...old } = h.record();
+  h.write(".lanes/state/T2.json", JSON.stringify(old), h.main);
+  for (const r of [h.gate(), h.audit()]) {
+    assert.equal(r.status, 2);
+    assert.match(r.stdout, /recreate the worktree/);
+  }
+});
+
+test("16b: a record belonging to another task ID is refused", (t) => {
+  const h = setup(t);
+  h.write(".lanes/state/T2.json", JSON.stringify({ ...h.record(), task: "t2" }), h.main);
+  refuses(h.gate(), "baseline_record");
+  assert.equal(h.audit().status, 2);
+});
+
+test("first gate refuses a worktree config that differs from main", (t) => {
+  const h = setup(t, { gate: false });
+  h.weakenConfig();
+  refuses(h.gate(), "config_changed");
+});
+
+test("first gate in a worktree refuses an uncommitted sibling spec", (t) => {
+  const h = setup(t, { gate: false });
+  h.append("docs/tasks/T1.md", "\nx\n");
+  refuses(h.gate(), "clean_baseline");
+});
+
+test("re-gating from a different tree is refused", (t) => {
+  const h = setup(t);
+  refuses(h.gate(SPEC, h.main), "baseline_root");
+});
+
+test("32: without a worktree, carried work is refused and the message says why", (t) => {
+  const h = setup(t, { gate: false });
+  passes(h.gate("docs/tasks/T1.md", h.main));
+  passes(h.gate("docs/tasks/T1.md", h.main));
+  h.append("src/lib/thing.js", "// round 1\n", h.main);
+  const g = h.gate("docs/tasks/T1.md", h.main);
+  refuses(g, "clean_baseline");
+  assert.match(g.json.reason, /worktree create/);
+});
