@@ -276,7 +276,7 @@ removed.
 | `commands/lanes-run.md` | FIX step: write the delta, gate it, pass both specs to review. Failover: describe carried work; audit the task worktree |
 | `commands/lanes-highway.md` | Same, where it restates failover |
 | `skills/lanes/SKILL.md` | FIX handling, including runs without a worktree |
-| `agents/lanes-implementer.md` | Accept deltas; let the dispatch prompt permit Revert paths; allow passing acceptance on a re-gate of the original |
+| `agents/lanes-implementer.md` | Accept deltas; let the dispatch prompt permit Revert paths; allow passing acceptance on a re-gate of the original, or when an earlier attempt already finished the delta |
 | `agents/lanes-claude-implementer.md` | Accept deltas and Revert; §9 |
 | `agents/lanes-reviewer.md` | Emit the delta format; review cumulatively against the original plus the latest delta; delegate commit → REJECT; new audit fields |
 | `templates/TEMPLATE.md` | Delta format: Fix round, Touch subset, Revert |
