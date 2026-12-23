@@ -140,7 +140,9 @@ Call the `dispatch_tool` named in `.lanes/config.json` (v1:
       listed under "Touch", except to restore files listed under
       "### Revert" to their state at the base commit: use
       `git show <base_sha>:<path>` for the original content, or delete
-      the file if it did not exist there. Do not add features, options,
+      the file if it did not exist there. After restoring a file, verify
+      it with `git diff --exit-code <base_sha> -- :/<path>`, because some
+      shells re-encode redirected output. Do not add features, options,
       refactors, or documentation beyond the spec. Never run any git
       command that writes — no commit, branch, checkout, merge, rebase,
       reset, stash, or tag. Leave every change uncommitted in the working
@@ -192,12 +194,13 @@ every command below runs from inside the worktree):
    working-tree inspection misses delegate commits.
 2. **Scope check** — read the report: every `out_of_scope` path, every
    `forbidden` path, every entry in `commits_past_base`, and a true
-   `branch_changed`, `spec_modified` or `main_config_changed` is a
-   violation (the delegate must leave all changes uncommitted; a commit
-   is a violation in itself). The audit is cumulative, so earlier
-   rounds' violations still count. `allowlisted` paths are
-   pipeline-owned artifacts and are not violations. Do not revert
-   anything yourself; list every violation under DEVIATIONS.
+   `branch_changed`, `head_moved`, `spec_modified` or
+   `main_config_changed` is a violation (the delegate must leave all
+   changes uncommitted; a commit is a violation in itself). The audit is
+   cumulative, so earlier rounds' violations still count.
+   `allowlisted` paths are pipeline-owned artifacts and are not
+   violations. Do not revert anything yourself; list every violation
+   under DEVIATIONS.
 3. Run the **Acceptance test command** yourself with Bash. Capture output.
 4. Run the **Regression guard** command yourself — the project's
    `command_prefix` + `test` command (`.lanes/config.json`). Capture output.

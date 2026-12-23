@@ -147,15 +147,18 @@ commands below are what Claude runs on your behalf.
    BACKEND_FAILURE / RATE_LIMITED.
 4. **Review.** The `lanes-reviewer` agent (frontier judgment) reruns
    every check itself and returns APPROVE, FIX (with a delta spec), or
-   REJECT. Scope violations and security-routed touches are automatic
-   REJECTs no matter how green the tests are.
+   REJECT. No scope violation passes, however green the tests are:
+   security-routed touches are automatic REJECTs, and out-of-scope work
+   is normally a FIX if it can be undone separately, a REJECT if it's
+   entangled with the task.
 5. **You act on the verdict.** APPROVE → commit in the task's worktree,
    merge the task branch (`git merge refs/heads/lanes/<task-id>` — the
    full name, because a tag with the same short name would win), remove
    the worktree, next task. FIX → a FIX round (below). REJECT → it's
-   yours now. A task spec still uncommitted in your main tree gates and
-   audits fine but makes that merge abort; the work stays committed on
-   `lanes/<task-id>`, so don't remove the worktree.
+   yours now. A task spec or `.lanes/config.json` still uncommitted in
+   your main tree gates and audits fine but makes that merge abort; the
+   work stays committed on `lanes/<task-id>`, so don't remove the
+   worktree.
 
 **FIX rounds.** The reviewer writes a *delta*: a short spec stating only
 what is wrong. Claude saves it in the task's worktree, not your main
@@ -354,13 +357,20 @@ message is the troubleshooting guide. The common ones:
   the task's tree. If the task has its own worktree, run the git commands
   the message names yourself, inside that worktree, in the order given;
   for a dispatched task they keep the work. Without a worktree, that tree
-  is your own branch: don't reset it — start the task over (below).
-- **Gate: ".lanes/config.json differs from …"** (`config_changed`). Both
-  your main tree's copy and the task worktree's (if it has one) must match
-  the file the task was first dispatched with. Restore whichever changed,
-  exactly (for example from git); setting the old value back may not be
-  enough. Otherwise start the task over. (If the message says "the main
-  repo's", start it over.)
+  is your own branch: don't reset it. Review `git log <base_sha>..HEAD`
+  (the message gives the commit) first, since a new baseline includes
+  those commits, then start the task over (below).
+- **Gate: ".lanes/config.json differs from …" or "… is missing"**
+  (`config_changed`). Both your main tree's copy and the task worktree's
+  (if it has one) must match the file the task was first dispatched with.
+  Restore whichever changed, exactly (for example from git); setting the
+  old value back may not be enough. Otherwise start the task over. (If the
+  message says "the main repo's", start it over.)
+- **Gate: "… changed or is missing …" or "the spec … is not a regular
+  file reached without a link"** (`spec_changed`). The task's original
+  spec (your main tree's copy counts too) or an earlier delta was edited,
+  deleted, or put behind a link since it was gated. Restore that file
+  exactly; otherwise start the task over.
 - **Gate: "FIX rounds need a worktree"** (`fix_round`). The task ran in a
   shared tree, where its work can't be told from yours. Finish the fix by
   hand, or set the changes aside (not the spec) and start the task over.

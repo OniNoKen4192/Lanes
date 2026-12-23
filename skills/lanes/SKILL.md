@@ -99,8 +99,8 @@ Once the plan is approved:
    spec into its worktree, and in the main tree the gate allows
    pipeline-owned paths and the audit reports them as `allowlisted`. A
    task worktree exempts only that task's own spec, gated deltas and
-   config copy. But a spec still uncommitted in main makes the APPROVE
-   merge abort (item 3).
+   config copy. But a spec or `.lanes/config.json` still uncommitted in
+   main makes the APPROVE merge abort (item 3).
 3. For each DELEGATE spec, create its isolation worktree first:
    `node "${CLAUDE_PLUGIN_ROOT}/bin/lanes-validate.mjs" worktree create --spec <spec-path>`
    (per-task worktree at `.lanes/worktrees/<task-id>`, branch
@@ -128,6 +128,17 @@ Once the plan is approved:
      `<worktree>/<tasks_dir>/<task-id>.fix-<n>.md` (the `<n>` it
      states), with no copy in main. Don't run `attention` on a delta: its
      Touch is already checked, and `attention` refuses an empty Touch.
+   - Before writing it, check that path from inside the worktree
+     (`base_sha` is in main's `.lanes/state/<task-id>.json`):
+
+         ls -ld <tasks_dir>/<task-id>.fix-<n>.md
+         git cat-file -e <base_sha>:<tasks_dir>/<task-id>.fix-<n>.md
+
+     Write if `ls` finds nothing, or if it shows a regular file (the
+     line starts with `-`) and `git cat-file` exits 0: that is an old
+     delta, committed under a reused task ID. If anything else is there,
+     a link (`l`) included, park the task (tell the human) and write
+     nothing.
    - Dispatch the implementer with the delta and the same worktree, then
      the reviewer with the original, the delta, the report and that
      worktree.

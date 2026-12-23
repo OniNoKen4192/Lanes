@@ -90,6 +90,17 @@ The delta's format is "Delta specs (FIX rounds)" in
    task and write nothing.
 2. **Write the delta** verbatim to
    `<worktree>/<tasks_dir>/<task-id>.fix-<n>.md`, with no copy in main.
+   First check that path from inside the worktree (`base_sha` is in
+   main's `.lanes/state/<task-id>.json`):
+
+       ls -ld <tasks_dir>/<task-id>.fix-<n>.md
+       git cat-file -e <base_sha>:<tasks_dir>/<task-id>.fix-<n>.md
+
+   Write if `ls` finds nothing, or if it shows a regular file (the line
+   starts with `-`) and `git cat-file` exits 0: that is an old delta,
+   committed under a reused task ID. If anything else is there, a link
+   (`l`) included, park the task and write nothing.
+
    Don't run `attention` on a delta: its Touch is a subset already
    checked, and `attention` refuses an empty Touch.
 3. **Dispatch** the implementer with the delta's path
@@ -139,8 +150,9 @@ non-empty, the task does not park. Spec:
    entries the report omitted → treat the task as
    IMPLEMENTED_WITH_DEVIATIONS with the audit's findings appended; any
    `forbidden` path or `commits_past_base` entry, or a true
-   `branch_changed`, `spec_modified` or `main_config_changed` → park
-   the task immediately, regardless of what the report claimed.
+   `branch_changed`, `head_moved`, `spec_modified` or
+   `main_config_changed` → park the task immediately, regardless
+   of what the report claimed.
 4. **Review as always.** `lanes-reviewer` gets the original spec (plus
    the delta in a FIX round), the report, and the same worktree — a diff
    is a diff. A later FIX round on a failover-implemented task follows

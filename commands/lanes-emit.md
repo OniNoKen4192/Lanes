@@ -221,6 +221,8 @@ End with, in this order:
    `.lanes/config.json`, or `agents/lanes-implementer.md` that disagreed with
    reality (the package manifest wins). Report only; never edit them.
 5. **Reminder to the user**: dispatch order must respect Depends on.
-   (Uncommitted spec files under `tasks_dir` are fine — the dispatch
-   gate's baseline allowlist covers pipeline-owned paths, and the audit
-   reports them as `allowlisted`, never as scope violations.)
+   Uncommitted specs under `tasks_dir` gate and audit fine: in the main
+   tree the gate allows pipeline-owned paths and the audit reports them
+   as `allowlisted`. A task worktree exempts only that task's own spec,
+   gated deltas and config copy. But a spec or `.lanes/config.json`
+   still uncommitted in main makes the APPROVE merge abort.

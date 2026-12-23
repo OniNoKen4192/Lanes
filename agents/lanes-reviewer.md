@@ -101,14 +101,21 @@ re-derive glob matches by judgment. For the diff content itself, use
 `commits_past_base` is non-empty).
 
 1. **A delegate commit is an automatic REJECT** — any entry in
-   `commits_past_base`, or `branch_changed: true` (HEAD is not on
-   `lanes/<task-id>`). The controller owns git state, and a task whose
-   HEAD moved can't be re-gated, so no FIX could be dispatched.
+   `commits_past_base`, `head_moved: true` (HEAD is not `base_sha`,
+   even with no commits past it: a merge could then lose the work), or
+   `branch_changed: true` (HEAD is not on `lanes/<task-id>`). The
+   controller owns git state, and a task whose HEAD moved can't be
+   re-gated, so no FIX could be dispatched.
    (`allowlisted` paths in the report are not scope violations.)
 2. **Every changed file must be in the original spec's Touch list.** Any
    file outside it — a whitespace change, a "helpful" cleanup, anything —
    is an automatic FIX (if the excess change is separable) or REJECT
-   (if it's entangled with the task), even if every test passes.
+   (if it's entangled with the task), even if every test passes. If the
+   path is staged (`git diff --cached --name-only <base_sha>` lists it),
+   REJECT and say a human must unstage it: the audit reads the index, and
+   the delegate may not write to git, so no Revert could clear it. A
+   `<task-id>.fix-*.md` in `out_of_scope` is a REJECT too, not a FIX: it
+   was planted where a delta would be written.
 3. **The union of the project's `security_routed` and `do_not_touch`
    lists (`.lanes/config.json`) is a standing exclusion — a change to
    any of these is an automatic REJECT, no exceptions.** No spec can

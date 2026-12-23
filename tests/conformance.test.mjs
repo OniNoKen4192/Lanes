@@ -694,6 +694,23 @@ test("fix rounds: a delegate commit is a REJECT", () => {
   for (const term of ["enforcement_config", "main_config_changed"]) assert.ok(reviewer.includes(term));
 });
 
+test("fix rounds: a moved HEAD is a REJECT, and parks a failover", () => {
+  const rule = read("agents/lanes-reviewer.md").split("delegate commit is an automatic")[1]
+    .split("**Every changed file must be")[0];
+  assert.ok(rule.includes("`head_moved: true`"));
+  const failover = read("commands/lanes-run.md").split("## Declared failover")[1];
+  assert.match(failover, /`head_moved`[^→]*→\s+park/);
+});
+
+test("fix rounds: nothing is written over a planted delta path", () => {
+  for (const f of ["commands/lanes-run.md", "skills/lanes/SKILL.md"]) {
+    for (const term of ["ls -ld", "git cat-file -e <base_sha>:<tasks_dir>/<task-id>.fix-<n>.md"]) {
+      assert.ok(read(f).includes(term), `${f} should check the delta path with ${JSON.stringify(term)}`);
+    }
+  }
+  assert.match(read("agents/lanes-reviewer.md"), /`<task-id>\.fix-\*\.md` in\s+`out_of_scope`[^.]*REJECT/);
+});
+
 test("fix rounds: a finished delta, Revert included, is not a red-check blocker", () => {
   for (const f of ["agents/lanes-implementer.md", "agents/lanes-claude-implementer.md"]) {
     const redCheck = read(f).split("**Acceptance test command exists")[1].split("**Touch list is non-empty**")[0];
