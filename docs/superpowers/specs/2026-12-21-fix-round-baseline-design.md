@@ -189,6 +189,10 @@ It runs in the recorded `root`, wherever it was called from. Today, failover's
 audit runs from main and reports `clean` for a worktree it never looked at
 (1.4). If `root` no longer exists, the audit fails.
 
+The audit also sets `head_moved: true` (a violation) when HEAD is not exactly
+`base_sha`, the gate's own test, because work left on a HEAD behind the base has
+no commits to list and its merge would bring nothing in.
+
 ### 6.2 Config
 
 - **Task tree:** if `.lanes/config.json` is missing, isn't a regular file, or

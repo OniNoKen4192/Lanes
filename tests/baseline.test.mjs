@@ -185,7 +185,9 @@ test("13: an amendment in main does not block carried work", (t) => {
 test("14: a dirty worktree with no record is refused", (t) => {
   const h = setup(t, { gate: false });
   h.append("src/lib/thing.js", "// early\n");
-  refuses(h.gate(), "clean_baseline");
+  const g = h.gate();
+  refuses(g, "clean_baseline");
+  assert.match(g.json.reason, /commit or stash these before dispatching/);
 });
 
 test("15: CRLF-only differences are not changes", (t) => {
@@ -230,7 +232,20 @@ test("16c: a record with a wrong-shaped field is refused by gate and audit", (t)
 test("first gate refuses a worktree config that differs from main", (t) => {
   const h = setup(t, { gate: false });
   h.weakenConfig();
-  refuses(h.gate(), "config_changed");
+  const g = h.gate();
+  refuses(g, "config_changed");
+  assert.match(g.json.reason, /differs from the main repo's/);
+  assert.ok(g.json.reason.includes(`worktree create --spec ${SPEC}`), g.json.reason);
+});
+
+test("first gate says a worktree config is missing when it is", (t) => {
+  const h = setup(t, { gate: false });
+  fs.rmSync(path.join(h.wt, ".lanes", "config.json"));
+  const g = h.gate();
+  refuses(g, "config_changed");
+  assert.match(g.json.reason, /config\.json is missing/);
+  assert.doesNotMatch(g.json.reason, /differs/);
+  assert.ok(g.json.reason.includes(`worktree create --spec ${SPEC}`), g.json.reason);
 });
 
 test("first gate in a worktree refuses an uncommitted sibling spec", (t) => {
@@ -241,7 +256,10 @@ test("first gate in a worktree refuses an uncommitted sibling spec", (t) => {
 
 test("re-gating from a different tree is refused", (t) => {
   const h = setup(t);
-  refuses(h.gate(SPEC, h.main), "baseline_root");
+  const g = h.gate(SPEC, h.main);
+  refuses(g, "baseline_root");
+  // The recorded tree may be gone, so gating from it can't be the only way on.
+  assert.ok(g.json.reason.includes(`worktree create --spec ${SPEC}`), g.json.reason);
 });
 
 test("a task worktree refuses another task ID, so no fresh baseline", (t) => {
@@ -262,7 +280,9 @@ test("32: without a worktree, carried work is refused and the message says why",
   h.append("src/lib/thing.js", "// round 1\n", h.main);
   const g = h.gate("docs/tasks/T1.md", h.main);
   refuses(g, "clean_baseline");
-  assert.match(g.json.reason, /worktree create/);
+  assert.match(g.json.reason, /working tree is not clean.*FIX rounds need a worktree.*worktree create/);
+  // Committing would only move HEAD, which the next gate refuses.
+  assert.doesNotMatch(g.json.reason, /commit or stash/);
 });
 
 test("11b: audit reports a main config change", (t) => {
@@ -455,11 +475,33 @@ test("22: a commit left on the task branch behind a detached HEAD fails the audi
   const clean = h.audit();
   passes(clean);
   assert.equal(clean.json.branch_changed, false);
+  assert.equal(clean.json.head_moved, false);
   hideCommit(h);
   const a = h.audit();
   assert.equal(a.status, 2, a.stdout + a.stderr);
   assert.equal(a.json.branch_changed, true);
   assert.equal(a.json.commits_past_base.length, 1);
+});
+
+test("22b: HEAD reset behind the base fails the audit", (t) => {
+  const h = setup(t, {
+    before: (fx) => {
+      fs.appendFileSync(path.join(fx.dir, "src/lib/thing.js"), "// base\n");
+      fx.git("commit", "-qm", "base", "--", "src/lib/thing.js");
+    },
+  });
+  h.append("src/lib/thing.js", "// work\n");
+  passes(h.audit());
+  h.git("reset", "-q", "--soft", "HEAD~1");
+  const a = h.audit();
+  assert.equal(a.status, 2, a.stdout + a.stderr);
+  assert.equal(a.json.verdict, "violations");
+  assert.equal(a.json.head_moved, true);
+  // Nothing else gives it away: a merge would say "Already up to date".
+  assert.deepEqual(a.json.commits_past_base, []);
+  assert.deepEqual(a.json.in_scope, ["src/lib/thing.js"]);
+  assert.deepEqual(a.json.out_of_scope, []);
+  assert.equal(a.json.branch_changed, false);
 });
 
 test("23: re-gating with HEAD off the task branch is head_moved", (t) => {
@@ -511,12 +553,16 @@ test("24c: without a worktree head_moved gives no reset command", (t) => {
   t.after(() => fx.cleanup());
   fs.writeFileSync(path.join(fx.dir, SPEC), T2_SPEC);
   passes(validate(fx.dir, "gate", "--spec", SPEC));
+  const base = fx.git("rev-parse", "HEAD");
   fs.appendFileSync(path.join(fx.dir, "src/lib/thing.js"), "// work\n");
   fx.git("commit", "-qm", "work", "--", "src/lib/thing.js");
   const g = validate(fx.dir, "gate", "--spec", SPEC);
   refuses(g, "head_moved");
   assert.ok(!g.json.reason.includes("git reset"), g.json.reason);
   assert.ok(g.json.reason.includes("worktree create"), g.json.reason);
+  // The new baseline would include the delegate's commit, so it is reviewed first.
+  const log = g.json.reason.indexOf(`git log ${base}..HEAD`);
+  assert.ok(log !== -1 && log < g.json.reason.indexOf("worktree create"), g.json.reason);
 });
 
 for (const [name, lose] of [

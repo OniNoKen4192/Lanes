@@ -840,7 +840,8 @@ function runGate(specPathArg) {
     // contract as the first gate. Nothing here writes the record.
     if (treePathKey(treeRootRel(root)) !== treePathKey(baseline.root)) {
       gateFail("baseline_root",
-        `task ${spec.taskId} was first gated in '${baseline.root}' — gate it from that tree`);
+        `task ${spec.taskId} was first gated in '${baseline.root}' — gate it from that tree, `
+        + `or start the task over with 'worktree create --spec ${baseline.spec_path}'`);
     }
     if (own && !onTaskBranch(spec.taskId)) {
       gateFail("head_moved",
@@ -854,8 +855,9 @@ function runGate(specPathArg) {
         `HEAD has moved from the baseline ${baseline.base_sha} — park the task; `
         + (own
           ? `a human runs 'git reset --soft ${baseline.base_sha}', which keeps the work where the audit can see it`
-          : "this is not a task worktree, so a reset would rewrite your own branch; start the task over with "
-            + `'worktree create --spec ${baseline.spec_path}'`));
+          : "this is not a task worktree, so a reset would rewrite your own branch; review "
+            + `'git log ${baseline.base_sha}..HEAD' first, since a new baseline includes those commits, `
+            + `then start the task over with 'worktree create --spec ${baseline.spec_path}'`));
     }
     if (mainConfigSha() !== baseline.config_sha256 || !treeConfigMatches(root, baseline.config_sha256)) {
       gateFail("config_changed",
@@ -911,8 +913,11 @@ function runGate(specPathArg) {
         + `'git switch lanes/${spec.taskId}'`);
     }
     if (treeRootRel(root) !== "." && !treeConfigMatches(root, mainConfigSha())) {
+      const what = lstatBelow(root, CONFIG_PATH) === undefined
+        ? "is missing, so it can't match the main repo's"
+        : "differs from the main repo's";
       gateFail("config_changed",
-        "this tree's .lanes/config.json differs from the main repo's — recreate the worktree");
+        `this tree's .lanes/config.json ${what} — start the task over with 'worktree create --spec ${specPath}'`);
     }
   }
 
@@ -931,8 +936,11 @@ function runGate(specPathArg) {
     const dirty = uncommitted.filter((p) => !allowed(p));
     if (dirty.length) {
       gateFail("clean_baseline",
-        "working tree is not clean — commit or stash these before dispatching so every post-task diff is attributable to the delegate"
-        + (baseline ? `. FIX rounds need a worktree: 'worktree create --spec ${specPath}'` : ""),
+        // On a re-gate, committing would only move HEAD.
+        baseline
+          ? "working tree is not clean, and here the delegate's work can't be told from anyone else's. "
+            + `FIX rounds need a worktree: 'worktree create --spec ${specPath}'`
+          : "working tree is not clean — commit or stash these before dispatching so every post-task diff is attributable to the delegate",
         { dirty });
     }
   }
@@ -969,9 +977,9 @@ function runGate(specPathArg) {
     }
   }
 
-  // Record the baseline (§5), once. The filename is the ID verbatim —
-  // safe because SAFE_ID was enforced above. "wx" so that even a race
-  // cannot replace a record. A new fix round is the only later change.
+  // Record the baseline (scope-gate design §5), once. The filename is the
+  // ID verbatim — safe because SAFE_ID was enforced above. "wx" so that even
+  // a race cannot replace a record. A new fix round is the only later change.
   const state = baseline ?? {
     state_version: 2,
     task: spec.taskId,
@@ -1085,6 +1093,9 @@ function buildAuditReport(state, config) {
       && eolHash(specAppendix(original)) !== state.spec_appendix_sha256,
     main_config_changed: mainConfigSha() !== state.config_sha256,
     branch_changed: own && !onTaskBranch(state.task),
+    // The gate's own test. Behind the base there are no commits to list, yet
+    // merging the branch would bring nothing in.
+    head_moved: head !== state.base_sha,
     commits_past_base: tips.length ? git("rev-list", ...tips, `^${state.base_sha}`).split("\n").filter(Boolean) : [],
     in_scope: [], out_of_scope: [], forbidden: [], allowlisted: [],
   };
@@ -1119,7 +1130,7 @@ function buildAuditReport(state, config) {
   }
   report.verdict =
     (report.forbidden.length || report.out_of_scope.length || report.commits_past_base.length
-      || report.branch_changed || report.spec_modified || report.main_config_changed)
+      || report.branch_changed || report.head_moved || report.spec_modified || report.main_config_changed)
       ? "violations" : "clean";
   return report;
 }
@@ -1505,8 +1516,8 @@ function clearEmptyShell(wtPath) {
 // copies. Line-ending-only differences are NOT staleness: an autocrlf
 // checkout legitimately differs from the main tree by CRLF, and copying
 // over it would dirty the worktree and block its clean removal. (The
-// gate and audit read config from the main tree regardless; the
-// worktree copy is a convenience snapshot for prose readers.)
+// gate and audit take their rules from the main tree's config, but they
+// also hash the worktree's copy, which must match the recorded config.)
 function syncIn(srcRel, destAbs) {
   fs.mkdirSync(path.dirname(destAbs), { recursive: true });
   const eol = (p) => fs.readFileSync(p, "utf8").replaceAll("\r\n", "\n");
