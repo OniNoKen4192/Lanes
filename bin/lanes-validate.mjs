@@ -205,15 +205,39 @@ function idError(id) {
   return `ID '${id}' is not a canonical Lanes ID — IDs name state files, branches, and worktrees verbatim and must match [A-Za-z0-9][A-Za-z0-9._-]* (e.g. <plan-slug>.03)`;
 }
 
+// The backticked first column of a `### <heading>` table.
+function specTable(text, heading) {
+  const section = (text.split(new RegExp(`^### ${heading}\\s*$`, "m"))[1] || "").split(/^### /m)[0];
+  return [...section.matchAll(/^\|\s*`([^`]+)`\s*\|/gm)].map((m) => m[1]);
+}
+
 // Extracts what the gate/audit need from a TEMPLATE.md-conformant spec:
-// Task ID and Model hint from Meta, Touch paths from the `### Touch` table.
+// Task ID, Model hint and Fix round from Meta, paths from the `### Touch`
+// and `### Revert` tables.
 function parseSpec(text) {
   const taskId = (text.match(/^\s*-\s+\*\*Task ID\*\*:\s*(\S+)/m) || [])[1];
   const modelHint = (text.match(/^\s*-\s+\*\*Model hint\*\*:\s*(\S+)/m) || [])[1];
-  const touchSection = (text.split(/^### Touch\s*$/m)[1] || "").split(/^### /m)[0];
-  const touch = [];
-  for (const m of touchSection.matchAll(/^\|\s*`([^`]+)`\s*\|/gm)) touch.push(m[1]);
-  return { taskId, modelHint, touch };
+  const fixRound = (text.match(/^\s*-\s+\*\*Fix round\*\*:[ \t]*(.*?)\s*$/m) || [])[1];
+  return { taskId, modelHint, fixRound, touch: specTable(text, "Touch"), revert: specTable(text, "Revert") };
+}
+
+// A delta spec (fix-round design §5) carries the marker or the delta's
+// name, so dropping one of the two never turns it into an original.
+function isDeltaSpec(spec, specPath) {
+  const name = path.posix.basename(normalizePath(specPath));
+  const prefix = `${spec.taskId}.fix-`;
+  return spec.fixRound !== undefined
+    || (name.startsWith(prefix) && /^\d+\.md$/.test(name.slice(prefix.length)));
+}
+
+// The first delta Touch entry that is neither an original entry nor a
+// literal path one of them matches (§5.1), or null.
+function touchSubsetError(deltaTouch, originalTouch) {
+  const original = originalTouch.map((t) => normalizePath(t).toLowerCase());
+  return deltaTouch.find((entry) => {
+    const p = normalizePath(entry);
+    return !original.includes(p.toLowerCase()) && (/[*?]/.test(p) || !matchAny(originalTouch, p));
+  }) ?? null;
 }
 
 // The immutable contract is everything ABOVE the "## Amendments" marker
@@ -417,6 +441,14 @@ function runParseChecks() {
   expect("spec.taskId", spec.taskId, "DEMO.03");
   expect("spec.modelHint", spec.modelHint, "luna");
   expect("spec.touch", spec.touch, ["src/lib/example.ts", "src/lib/__tests__/example.test.ts"]);
+  expect("spec.fixRound", spec.fixRound, undefined);
+  expect("spec.revert", spec.revert, []);
+  const delta = parseSpec(SAMPLE_SPEC
+    .replace("- **Model hint**", "- **Fix round**: 2\n- **Model hint**")
+    .replace("### Do NOT touch", "### Revert\n| `src/extra.ts` | restore | undo |\n\n### Do NOT touch"));
+  expect("delta.fixRound", delta.fixRound, "2");
+  expect("delta.touch", delta.touch, spec.touch);
+  expect("delta.revert", delta.revert, ["src/extra.ts"]);
   return failures;
 }
 
@@ -490,8 +522,10 @@ function diffPathsZ(out) {
   return paths;
 }
 
-function sha256(buf) {
-  return createHash("sha256").update(buf).digest("hex");
+// SHA-256 of a spec or config with CRLF read as LF — the same rule
+// syncIn applies, so an autocrlf checkout is never a change.
+function eolHash(text) {
+  return createHash("sha256").update(text.replaceAll("\r\n", "\n")).digest("hex");
 }
 
 // The repo root that owns .lanes/state: in a linked worktree, the MAIN
@@ -500,6 +534,194 @@ function sha256(buf) {
 // spec 2026-07-25-worktree-isolation §2).
 function mainRepoRoot() {
   return path.resolve(git("rev-parse", "--git-common-dir"), "..");
+}
+
+// ---------------------------------------------------------------- baseline
+
+// One baseline per task: the first gate creates the record, nothing
+// overwrites it, and everything after is judged against it (design spec
+// 2026-12-21-fix-round-baseline §3-§4).
+
+function statePathFor(taskId) {
+  return path.join(mainRepoRoot(), ".lanes", "state", `${taskId}.json`);
+}
+
+// null when the task has no record. A record that cannot be trusted
+// throws — it is never treated as absent.
+function readBaseline(taskId) {
+  const statePath = statePathFor(taskId);
+  const refuse = (why) => {
+    throw new Error(`baseline record ${statePath} ${why} — recreate the worktree: `
+      + `'worktree remove --task ${taskId}', then 'worktree create --spec <path>'`);
+  };
+  let record;
+  try {
+    record = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  } catch (err) {
+    if (err.code === "ENOENT") return null;
+    refuse("is unreadable");
+  }
+  if (record?.state_version !== 2) refuse("is not state_version 2");
+  // Exact match: a case-insensitive filesystem hands T2's file to t2.
+  if (record.task !== taskId) refuse(`belongs to task '${record.task}', not '${taskId}'`);
+  // The audit verdict rests on these, so a wrong shape is not trusted either.
+  const malformed = [
+    ...["touch", "fix_rounds"].filter((k) => !Array.isArray(record[k])),
+    ...["base_sha", "root", "spec_path", "spec_sha256", "config_sha256"].filter((k) => typeof record[k] !== "string"),
+  ];
+  if (malformed.length) refuse(`has a missing or wrong-shaped field (${malformed.join(", ")})`);
+  return record;
+}
+
+// Tree paths compare by their real on-disk form; only win32 folds case.
+function treePathKey(p) {
+  const key = normalizePath(p);
+  return process.platform === "win32" ? key.toLowerCase() : key;
+}
+
+// A tree's root relative to the main repo root, "." for the main tree.
+function treeRootRel(root) {
+  const rel = path.relative(fs.realpathSync.native(mainRepoRoot()), fs.realpathSync.native(root));
+  return normalizePath(rel) || ".";
+}
+
+function isOwnWorktree(root, taskId) {
+  return treePathKey(treeRootRel(root)) === treePathKey(`.lanes/worktrees/${taskId}`);
+}
+
+// A caller standing in <main>/.lanes/worktrees/<name> must be in that tree,
+// and the tree must still resolve to <main>. A replaced .git would make the
+// delegate's own files stand in for main's config, spec and records, and can
+// misreport its top level (core.worktree), so what to expect comes from the
+// cwd's real path, not from git. Run before trusting other git output (§4).
+function assertStillWorktree() {
+  // The outermost match: a delegate can nest a look-alike inside its tree.
+  let tree = null;
+  for (let dir = fs.realpathSync.native(process.cwd()); dir !== path.dirname(dir); dir = path.dirname(dir)) {
+    const parent = path.dirname(dir);
+    if (treePathKey(path.basename(parent)) === "worktrees"
+        && treePathKey(path.basename(path.dirname(parent))) === ".lanes") tree = dir;
+  }
+  if (!tree) return;
+  const main = path.dirname(path.dirname(path.dirname(tree)));
+  const key = (p) => treePathKey(fs.realpathSync.native(p));
+  let intact = false;
+  try {
+    intact = key(git("rev-parse", "--show-toplevel")) === key(tree) && key(mainRepoRoot()) === key(main);
+  } catch {}
+  if (!intact) {
+    throw new Error(`the tree ${tree} is no longer a worktree of this repo (${main}) — `
+      + `its .git leads elsewhere; recreate the worktree`);
+  }
+}
+
+// git's output, or null when git itself says no (not merely failing to run).
+function gitOrNull(...args) {
+  try {
+    return execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trimEnd();
+  } catch (err) {
+    if (typeof err.status !== "number") throw err;
+    return null;
+  }
+}
+
+// A task worktree's branch is what gets merged, so HEAD must be on it and it
+// must exist: commits left there behind a detached HEAD would merge unseen.
+function onTaskBranch(taskId) {
+  const ref = `refs/heads/lanes/${taskId}`;
+  return gitOrNull("symbolic-ref", "-q", "HEAD") === ref && gitOrNull("rev-parse", "-q", "--verify", ref) !== null;
+}
+
+// lstat of rel below root, taking no link on the way (a Windows junction is
+// one): undefined if nothing is there, null if a level of rel is a link.
+function lstatBelow(root, rel) {
+  let p = root;
+  let stat = null;
+  for (const part of normalizePath(rel).split("/")) {
+    p = path.join(p, part);
+    try { stat = fs.lstatSync(p); } catch (err) {
+      // ENOTDIR: a parent is now a file, so there is nothing here either.
+      if (err.code === "ENOENT" || err.code === "ENOTDIR") return undefined;
+      throw err;
+    }
+    if (stat.isSymbolicLink()) return null;
+  }
+  return stat;
+}
+
+// The text of the spec or config at rel below root; undefined if nothing is
+// there, null if it is not a regular file or is reached through a link,
+// neither of which is read.
+function regularText(root, rel) {
+  const stat = lstatBelow(root, rel);
+  if (!stat) return stat;
+  return stat.isFile() ? fs.readFileSync(path.join(root, rel), "utf8") : null;
+}
+
+// False when the tree's config is missing, not a regular file, behind a
+// link, or differs.
+function treeConfigMatches(root, sha) {
+  try {
+    const text = regularText(root, ".lanes/config.json");
+    return typeof text === "string" && eolHash(text) === sha;
+  } catch {
+    return false;
+  }
+}
+
+function mainConfigSha() {
+  return eolHash(fs.readFileSync(path.join(mainRepoRoot(), ".lanes", "config.json"), "utf8"));
+}
+
+// Has the original spec's body changed? The tree must still hold it;
+// main's copy counts only if there is one, and only the file itself is
+// checked for being a link there.
+function originalSpecDrift(state, root) {
+  const drifted = (text) => text === null || eolHash(specBody(text)) !== state.spec_sha256;
+  const inTree = regularText(root, state.spec_path);
+  const mainCopy = path.join(mainRepoRoot(), state.spec_path);
+  const inMain = regularText(path.dirname(mainCopy), path.basename(mainCopy));
+  return inTree === undefined || drifted(inTree) || (inMain !== undefined && drifted(inMain));
+}
+
+// Is this path some task's original spec or gated delta? A spec that cannot
+// be read names no Task ID, so the records are searched by path.
+function isRecordedSpec(specPath) {
+  const dir = path.join(mainRepoRoot(), ".lanes", "state");
+  if (!fs.existsSync(dir)) return false;
+  return fs.readdirSync(dir).filter((f) => f.endsWith(".json")).some((f) => {
+    try {
+      const record = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+      return record.spec_path === specPath || record.fix_rounds.some((r) => r.path === specPath);
+    } catch {
+      return false; // another task's bad record; readBaseline judges this task's
+    }
+  });
+}
+
+// Changes into the recorded tree, wherever the caller stands. A directory
+// that git no longer treats as that tree would be judged as its parent.
+function enterBaselineRoot(state) {
+  const root = path.resolve(mainRepoRoot(), state.root);
+  const key = (p) => treePathKey(fs.realpathSync.native(p));
+  let intact = false;
+  try {
+    process.chdir(root);
+    intact = key(git("rev-parse", "--show-toplevel")) === key(root);
+  } catch {}
+  if (!intact) {
+    throw new Error(`the recorded tree ${root} is missing or is no longer its own git worktree — `
+      + `the task cannot be audited`);
+  }
+  assertStillWorktree();
+  return root;
+}
+
+// The paths a task's own worktree may carry that are not its work. Compare
+// them exactly and case-sensitively: matchAny reads * and ? as globs,
+// ignores case, and matches everything beneath a literal.
+function ownAllowlist(state) {
+  return [state.spec_path, ".lanes/config.json", ...state.fix_rounds.map((r) => r.path)];
 }
 
 function submodulePaths() {
@@ -536,8 +758,24 @@ function resolvedInsideRepo(p, rootReal) {
   return real === rootReal || real.startsWith(rootReal + "/");
 }
 
+// Path hygiene for one Touch or Revert entry (§6): it stays inside the tree
+// and outside every submodule. Returns the normalized path.
+function checkTreePath(table, entry, rootReal, submodules) {
+  const p = normalizePath(entry);
+  if (path.isAbsolute(p) || p.includes(":") || /(^|\/)\.\.(\/|$)/.test(p)) {
+    gateFail("security_gate", `${table} path escapes the repo: ${entry}`);
+  }
+  const sub = matchAny(submodules, p);
+  if (sub) gateFail("security_gate", `${table} path is inside submodule '${sub}': ${entry}`);
+  if (!resolvedInsideRepo(p, rootReal)) {
+    gateFail("security_gate", `${table} path resolves outside the repo (symlink escape or unresolvable): ${entry}`);
+  }
+  return p;
+}
+
 function runGate(specPathArg) {
   if (!specPathArg) { console.error("gate: --spec <path> required"); process.exit(1); }
+  try { assertStillWorktree(); } catch (err) { gateFail("baseline_root", String(err.message || err)); }
   const root = git("rev-parse", "--show-toplevel");
   process.chdir(root);
   const rootReal = normalizePath(fs.realpathSync(root)).toLowerCase();
@@ -546,16 +784,27 @@ function runGate(specPathArg) {
   try { config = loadConfig(mainRepoRoot()); } catch (err) { gateFail("config", String(err.message || err)); }
 
   const specPath = normalizePath(specPathArg);
-  if (!fs.existsSync(specPath)) gateFail("spec", `spec file not found: ${specPath}`);
-  if (path.isAbsolute(specPath) || specPath.includes(":") || /(^|\/)\.\.(\/|$)/.test(specPath)
-      || !resolvedInsideRepo(specPath, rootReal)) {
-    gateFail("spec", `spec path is outside the repo: ${specPathArg}`);
+  const outside = () => gateFail("spec", `spec path is outside the repo: ${specPathArg}`);
+  if (path.isAbsolute(specPath) || specPath.includes(":") || /(^|\/)\.\.(\/|$)/.test(specPath)) outside();
+  const stat = lstatBelow(root, specPath);
+  if (stat === undefined) gateFail("spec", `spec file not found: ${specPath}`);
+  if (!stat?.isFile()) {
+    const what = "not a regular file reached without a link";
+    if (isRecordedSpec(specPath)) {
+      gateFail("spec_changed", `the spec ${specPath} is ${what} — restore it, or recreate the worktree`);
+    }
+    gateFail("spec", `the spec is ${what}: ${specPath}`);
   }
-  const specText = fs.readFileSync(specPath, "utf8");
-  const spec = parseSpec(specBody(specText));
+  if (!resolvedInsideRepo(specPath, rootReal)) outside();
+  const text = fs.readFileSync(specPath, "utf8");
+  const spec = parseSpec(specBody(text));
   if (!spec.taskId) gateFail("spec", "spec has no '**Task ID**:' entry in Meta");
   if (!SAFE_ID.test(spec.taskId)) gateFail("spec", idError(spec.taskId));
-  if (!spec.touch.length) gateFail("spec", "spec's Touch table is empty or unparseable");
+  // Only a delta that reverts something may leave Touch empty (§5.2).
+  const delta = isDeltaSpec(spec, specPath);
+  if (!spec.touch.length && !(delta && spec.revert.length)) {
+    gateFail("spec", "spec's Touch table is empty or unparseable");
+  }
 
   // Routing law (§3.1 check 4): a keep-hinted spec never dispatches.
   if ((spec.modelHint || "").toLowerCase() === "keep") {
@@ -563,30 +812,143 @@ function runGate(specPathArg) {
       `spec ${spec.taskId} is 'Model hint: keep' — security-routed work must go to a KEEP implementer, never DELEGATE`);
   }
 
-  // Clean baseline except pipeline allowlist (§3.1 check 2, §2 decision 3).
-  const allowlist = [".lanes", config.pipeline.tasks_dir, config.pipeline.plans_dir, config.pipeline.ledger];
-  const dirty = [];
-  for (const p of statusPathsZ(gitz("status", "--porcelain", "-z", "--untracked-files=all"))) {
-    if (!matchAny(allowlist, p)) dirty.push(p);
+  // A task worktree gates only its own ID, checked before the record
+  // lookup: the delegate can write the spec, and a changed Task ID would
+  // otherwise earn a fresh baseline (fix-round design §4).
+  const own = isOwnWorktree(root, spec.taskId);
+  if (!own && treePathKey(path.posix.dirname(treeRootRel(root))) === treePathKey(".lanes/worktrees")) {
+    gateFail("baseline_root",
+      `the worktree '${treeRootRel(root)}' may gate only the task it is named for, not ${spec.taskId}`);
   }
-  if (dirty.length) {
-    gateFail("clean_baseline",
-      "working tree is not clean — commit or stash these before dispatching so every post-task diff is attributable to the delegate",
-      { dirty });
+
+  // A delta is the FIX round of a task with its own worktree (§8): elsewhere
+  // the delegate's uncommitted work cannot be told from anyone else's.
+  if (delta && !own) {
+    gateFail("fix_round",
+      "FIX rounds need a worktree, and a delta spec is gated only in its task's own — "
+      + "'worktree create --spec <original spec>' starts the task over in one");
+  }
+
+  let baseline;
+  try { baseline = readBaseline(spec.taskId); } catch (err) { gateFail("baseline_record", String(err.message || err)); }
+  // The round a delta stands for, and whether it still needs recording.
+  let fixRound = 0;
+  let newRound = null;
+
+  if (baseline) {
+    // Re-gate (fix-round design §4.2): same tree, HEAD, config and
+    // contract as the first gate. Nothing here writes the record.
+    if (treePathKey(treeRootRel(root)) !== treePathKey(baseline.root)) {
+      gateFail("baseline_root",
+        `task ${spec.taskId} was first gated in '${baseline.root}' — gate it from that tree, `
+        + `or start the task over with 'worktree create --spec ${baseline.spec_path}'`);
+    }
+    if (own && !onTaskBranch(spec.taskId)) {
+      gateFail("head_moved",
+        `HEAD is not on lanes/${spec.taskId}, the branch that gets merged — park the task; a human runs, `
+        + "in this worktree and in this order: 'git switch --detach', "
+        + `'git reset --soft ${baseline.base_sha}', 'git switch lanes/${spec.taskId}', `
+        + `'git reset --soft ${baseline.base_sha}' — this keeps the work and moves no other branch`);
+    }
+    if (git("rev-parse", "HEAD") !== baseline.base_sha) {
+      gateFail("head_moved",
+        `HEAD has moved from the baseline ${baseline.base_sha} — park the task; `
+        + (own
+          ? `a human runs 'git reset --soft ${baseline.base_sha}', which keeps the work where the audit can see it`
+          : "this is not a task worktree, so a reset would rewrite your own branch; review "
+            + `'git log ${baseline.base_sha}..HEAD' first, since a new baseline includes those commits, `
+            + `then start the task over with 'worktree create --spec ${baseline.spec_path}'`));
+    }
+    if (mainConfigSha() !== baseline.config_sha256 || !treeConfigMatches(root, baseline.config_sha256)) {
+      gateFail("config_changed",
+        ".lanes/config.json differs from the one this task was first gated with — restore it, or recreate the worktree");
+    }
+    if (originalSpecDrift(baseline, root)) {
+      gateFail("spec_changed",
+        `the original spec ${baseline.spec_path} changed or is missing since the first gate — `
+        + "restore it, or recreate the worktree");
+    }
+    const changed = baseline.fix_rounds.filter((r) => deltaTampered(baseline, root, r));
+    if (changed.length) {
+      // The submitted latest delta, edited, is refused as a bad delta (§5).
+      const latest = baseline.fix_rounds.at(-1);
+      const submitted = delta && changed[0] === latest && specPath === latest.path;
+      gateFail(submitted ? "spec" : "spec_changed",
+        `the gated delta ${changed[0].path} changed or is missing — restore it, or recreate the worktree`);
+    }
+    if (delta) {
+      // §5.1: marker, name and directory agree; rounds are taken in order
+      // and a gated one never changes.
+      const rounds = baseline.fix_rounds;
+      const next = rounds.length + 1;
+      if (!/^[1-9]\d*$/.test(spec.fixRound ?? "")) {
+        gateFail("spec", `a delta spec needs '- **Fix round**: <n>' in Meta, numbered from 1; the next is ${next}`);
+      }
+      fixRound = Number(spec.fixRound);
+      const expected = path.posix.join(normalizePath(config.pipeline.tasks_dir), `${spec.taskId}.fix-${fixRound}.md`);
+      if (specPath !== expected) {
+        gateFail("spec", `the delta for fix round ${fixRound} must be ${expected}, not ${specPath}`);
+      }
+      const sha256 = eolHash(text);
+      const repeat = fixRound === rounds.length && rounds.at(-1).sha256 === sha256;
+      if (!repeat && fixRound !== next) {
+        gateFail("spec",
+          `fix round ${fixRound} is not open — a gated delta never changes; the next round is ${next}`);
+      }
+      const extra = touchSubsetError(spec.touch, baseline.touch);
+      if (extra !== null) {
+        gateFail("spec", `delta Touch entry '${extra}' is not within the original spec's Touch list`);
+      }
+      if (!repeat) newRound = { round: fixRound, path: specPath, sha256, gated_at: new Date().toISOString() };
+    } else if (treePathKey(fs.realpathSync.native(specPath)) !== treePathKey(fs.realpathSync.native(baseline.spec_path))) {
+      gateFail("spec", `task ${spec.taskId} was first gated with ${baseline.spec_path}, not ${specPath}`);
+    }
+  } else {
+    if (delta) {
+      gateFail("spec", `task ${spec.taskId} has no baseline — gate its original spec before any delta`);
+    }
+    if (own && !onTaskBranch(spec.taskId)) {
+      gateFail("head_moved",
+        `HEAD is not on lanes/${spec.taskId}, the branch that gets merged — a human runs `
+        + `'git switch lanes/${spec.taskId}'`);
+    }
+    if (treeRootRel(root) !== "." && !treeConfigMatches(root, mainConfigSha())) {
+      const what = lstatBelow(root, CONFIG_PATH) === undefined
+        ? "is missing, so it can't match the main repo's"
+        : "differs from the main repo's";
+      gateFail("config_changed",
+        `this tree's .lanes/config.json ${what} — start the task over with 'worktree create --spec ${specPath}'`);
+    }
+  }
+
+  if (!delta && spec.revert.length) {
+    gateFail("spec", "only a delta spec may have a Revert table");
+  }
+
+  // Uncommitted work. In the task's own worktree a first gate allows only
+  // what 'worktree create' puts there, and a re-gate carries anything.
+  // Elsewhere: clean except the pipeline allowlist (§3.1 check 2, §2 decision 3).
+  const uncommitted = statusPathsZ(gitz("status", "--porcelain", "-z", "--untracked-files=all"));
+  if (!(own && baseline)) {
+    const allowed = own
+      ? (p) => [specPath, ".lanes/config.json"].includes(p)
+      : (p) => matchAny([".lanes", config.pipeline.tasks_dir, config.pipeline.plans_dir, config.pipeline.ledger], p);
+    const dirty = uncommitted.filter((p) => !allowed(p));
+    if (dirty.length) {
+      gateFail("clean_baseline",
+        // On a re-gate, committing would only move HEAD.
+        baseline
+          ? "working tree is not clean, and here the delegate's work can't be told from anyone else's. "
+            + `FIX rounds need a worktree: 'worktree create --spec ${specPath}'`
+          : "working tree is not clean — commit or stash these before dispatching so every post-task diff is attributable to the delegate",
+        { dirty });
+    }
   }
 
   // Security gate + path hygiene on every Touch path (§3.1 check 5, §6).
   const submodules = submodulePaths();
   for (const t of spec.touch) {
-    const p = normalizePath(t);
-    if (path.isAbsolute(p) || p.includes(":") || /(^|\/)\.\.(\/|$)/.test(p)) {
-      gateFail("security_gate", `Touch path escapes the repo: ${t}`);
-    }
-    const sub = matchAny(submodules, p);
-    if (sub) gateFail("security_gate", `Touch path is inside submodule '${sub}': ${t}`);
-    if (!resolvedInsideRepo(p, rootReal)) {
-      gateFail("security_gate", `Touch path resolves outside the repo (symlink escape or unresolvable): ${t}`);
-    }
+    const p = checkTreePath("Touch", t, rootReal, submodules);
     for (const [list, patterns] of [["security_routed", config.routing.security_routed], ["do_not_touch", config.routing.do_not_touch]]) {
       const hit = matchAny(patterns, p);
       if (hit) {
@@ -597,77 +959,168 @@ function runGate(specPathArg) {
     }
   }
 
-  // Record the baseline (§5). The filename is the ID verbatim — safe
-  // because SAFE_ID was enforced above.
-  const taskFile = spec.taskId;
-  const state = {
+  // Revert paths get the same hygiene on every gate: a link can be planted
+  // between gates, and restoring through it would write outside the tree.
+  for (const entry of spec.revert) checkTreePath("Revert", entry, rootReal, submodules);
+
+  // Revert (fix-round design §5.2): each path is out of scope in the
+  // cumulative audit right now. A repeat gate skips this, since the file may
+  // already be restored. The submitted delta counts as recorded, so it can't
+  // name itself.
+  if (newRound && spec.revert.length) {
+    const outOfScope = buildAuditReport({ ...baseline, fix_rounds: [...baseline.fix_rounds, newRound] }, config)
+      .out_of_scope;
+    const bad = spec.revert.find((entry) => !outOfScope.includes(normalizePath(entry)));
+    if (bad !== undefined) {
+      gateFail("spec", `Revert path '${bad}' is refused — only a file that is currently out of scope can be reverted`,
+        { path: normalizePath(bad) });
+    }
+  }
+
+  // Record the baseline (scope-gate design §5), once. The filename is the
+  // ID verbatim — safe because SAFE_ID was enforced above. "wx" so that even
+  // a race cannot replace a record. A new fix round is the only later change.
+  const state = baseline ?? {
+    state_version: 2,
     task: spec.taskId,
     spec_path: specPath,
-    spec_sha256: sha256(specBody(specText)),
-    spec_appendix_sha256: sha256(specAppendix(specText)),
+    spec_sha256: eolHash(specBody(text)),
+    spec_appendix_sha256: eolHash(specAppendix(text)),
     touch: spec.touch.map(normalizePath),
     base_sha: git("rev-parse", "HEAD"),
+    root: treeRootRel(root),
+    config_sha256: mainConfigSha(),
     dispatched_at: new Date().toISOString(),
+    fix_rounds: [],
   };
-  const stateDir = path.join(mainRepoRoot(), ".lanes", "state");
-  fs.mkdirSync(stateDir, { recursive: true });
-  const statePath = path.join(stateDir, `${taskFile}.json`);
-  fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + "\n");
-  console.log(JSON.stringify({ ok: true, task: spec.taskId, base_sha: state.base_sha, state_path: statePath }));
+  const statePath = statePathFor(spec.taskId);
+  if (!baseline) {
+    fs.mkdirSync(path.dirname(statePath), { recursive: true });
+    fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + "\n", { flag: "wx" });
+  } else if (newRound) {
+    state.fix_rounds.push(newRound);
+    fs.writeFileSync(`${statePath}.tmp`, JSON.stringify(state, null, 2) + "\n");
+    fs.renameSync(`${statePath}.tmp`, statePath);
+  }
+  const carried = own ? uncommitted.filter((p) => !ownAllowlist(state).includes(p)).sort() : [];
+  console.log(JSON.stringify({ ok: true, task: spec.taskId, base_sha: state.base_sha, state_path: statePath,
+    regate: Boolean(baseline), fix_round: fixRound, carried }));
 }
 
 // ---------------------------------------------------------------- audit
 
-function runAudit(taskIdArg) {
-  if (!taskIdArg) { console.error("audit: --task <id> required"); process.exit(1); }
-  if (!SAFE_ID.test(taskIdArg)) {
-    console.log(JSON.stringify({ task: taskIdArg, verdict: "violations", error: idError(taskIdArg) }));
-    process.exit(2);
-  }
-  const root = git("rev-parse", "--show-toplevel");
-  process.chdir(root);
-  const config = loadConfig(mainRepoRoot());
+const CONFIG_PATH = ".lanes/config.json";
 
-  const statePath = path.join(mainRepoRoot(), ".lanes", "state", `${taskIdArg}.json`);
-  if (!fs.existsSync(statePath)) {
-    console.log(JSON.stringify({ task: taskIdArg, verdict: "violations",
-      error: `no baseline state at ${statePath} — was this task dispatched through the gate?` }));
-    process.exit(2);
+// The text of a git blob such as ":path" or "<sha>:path", null if absent.
+function blobText(ref) {
+  try {
+    return execFileSync("git", ["show", ref], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  } catch (err) {
+    if (err.status !== 128) throw err;
+    return null;
   }
-  const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
-  if (!Array.isArray(state.touch)) {
-    console.log(JSON.stringify({ task: state.task, verdict: "violations",
-      error: "state file has no touch snapshot — re-run gate (state predates it or was tampered)" }));
-    process.exit(2);
-  }
-  const specText = fs.readFileSync(state.spec_path, "utf8");
+}
+
+// The mode of the index entry at exactly rel, null if there is none.
+function stagedMode(rel) {
+  const entry = gitz("ls-files", "-s", "-z", "--", `:(literal)${rel}`).split("\0")
+    .find((e) => e.slice(e.indexOf("\t") + 1) === rel);
+  return entry ? entry.split(" ")[0] : null;
+}
+
+// Does the index hold something other than what was recorded (the hash of
+// the part of the file that pick returns) or the whole file at base_sha? A
+// tampered copy must not hide behind a restored one (§6.2, §6.3). A staged
+// link or submodule is never what was recorded.
+function stagedTampered(state, rel, sha, pick = (text) => text) {
+  const mode = stagedMode(rel);
+  if (mode && !mode.startsWith("100")) return true;
+  const staged = blobText(`:${rel}`);
+  if (staged !== null && eolHash(pick(staged)) === sha) return false;
+  const base = blobText(`${state.base_sha}:${rel}`);
+  if (staged === null || base === null) return staged !== base;
+  return eolHash(staged) !== eolHash(base);
+}
+
+// Has the task tree's config been changed, in the working copy or in the
+// index?
+function treeConfigTampered(state, root) {
+  return !treeConfigMatches(root, state.config_sha256) || stagedTampered(state, CONFIG_PATH, state.config_sha256);
+}
+
+// Has a gated delta changed or gone? It need not be in the index at all.
+function deltaTampered(state, root, round) {
+  const text = regularText(root, round.path);
+  return typeof text !== "string" || eolHash(text) !== round.sha256
+    || (stagedMode(round.path) !== null && stagedTampered(state, round.path, round.sha256));
+}
+
+// Has the original spec or any gated delta changed?
+function specTampered(state, root) {
+  return originalSpecDrift(state, root)
+    || stagedTampered(state, state.spec_path, state.spec_sha256, specBody)
+    || state.fix_rounds.some((r) => deltaTampered(state, root, r));
+}
+
+// The cumulative audit of everything since the baseline, against the
+// original Touch list (§6). Assumes the cwd is the recorded root.
+function buildAuditReport(state, config) {
+  const root = process.cwd();
+  const own = isOwnWorktree(root, state.task);
+  // Null on an unborn HEAD, which a deleted task branch leaves behind.
+  const head = gitOrNull("rev-parse", "-q", "--verify", "HEAD");
 
   // All four surfaces (§3.2): committed, staged, unstaged, untracked.
   const changed = new Set();
   const collect = (out) => { for (const p of diffPathsZ(out)) changed.add(p); };
-  collect(gitz("diff", "--name-status", "-z", `${state.base_sha}..HEAD`));
-  collect(gitz("diff", "--name-status", "-z", "--cached"));
+  if (head) collect(gitz("diff", "--name-status", "-z", `${state.base_sha}..HEAD`));
+  collect(gitz("diff", "--name-status", "-z", "--cached", ...(head ? [] : [state.base_sha])));
   collect(gitz("diff", "--name-status", "-z"));
   for (const p of gitz("ls-files", "--others", "--exclude-standard", "-z").split("\0")) {
     if (p) changed.add(normalizePath(p));
   }
 
-  const allowlist = [".lanes", config.pipeline.tasks_dir, config.pipeline.plans_dir, config.pipeline.ledger];
+  // Commits past the base, from HEAD and from the branch that gets merged.
+  const branch = `refs/heads/lanes/${state.task}`;
+  const tips = [head, own && gitOrNull("rev-parse", "-q", "--verify", branch)].filter(Boolean);
+
+  const original = regularText(root, state.spec_path);
   const report = {
     task: state.task,
     base_sha: state.base_sha,
-    spec_modified: sha256(specBody(specText)) !== state.spec_sha256,
-    spec_appendix_modified: sha256(specAppendix(specText)) !== (state.spec_appendix_sha256 ?? sha256("")),
-    commits_past_base: git("rev-list", `${state.base_sha}..HEAD`).split("\n").filter(Boolean),
+    spec_modified: specTampered(state, root),
+    spec_appendix_modified: typeof original === "string"
+      && eolHash(specAppendix(original)) !== state.spec_appendix_sha256,
+    main_config_changed: mainConfigSha() !== state.config_sha256,
+    branch_changed: own && !onTaskBranch(state.task),
+    // The gate's own test. Behind the base there are no commits to list, yet
+    // merging the branch would bring nothing in.
+    head_moved: head !== state.base_sha,
+    commits_past_base: tips.length ? git("rev-list", ...tips, `^${state.base_sha}`).split("\n").filter(Boolean) : [],
     in_scope: [], out_of_scope: [], forbidden: [], allowlisted: [],
   };
+
+  // Config runs before the allowlist and overrides Touch.
+  if (treeConfigTampered(state, root)) {
+    report.forbidden.push({ path: CONFIG_PATH, list: "enforcement_config", pattern: CONFIG_PATH });
+    changed.delete(CONFIG_PATH);
+  }
+
+  const allowed = own
+    ? (p) => ownAllowlist(state).includes(p)
+    : (p) => matchAny([".lanes", config.pipeline.tasks_dir, config.pipeline.plans_dir, config.pipeline.ledger], p);
   for (const p of [...changed].sort()) {
+    // A case variant overwrites the real config on Windows and macOS (§6.2).
+    if (p !== CONFIG_PATH && p.toLowerCase() === CONFIG_PATH) {
+      report.forbidden.push({ path: p, list: "enforcement_config", pattern: CONFIG_PATH });
+      continue;
+    }
     // Deny beats allow (§6.7): forbidden wins even over the pipeline allowlist.
     const secHit = matchAny(config.routing.security_routed, p);
     const dntHit = secHit ? null : matchAny(config.routing.do_not_touch, p);
     if (secHit || dntHit) {
       report.forbidden.push({ path: p, list: secHit ? "security_routed" : "do_not_touch", pattern: secHit || dntHit });
-    } else if (matchAny(allowlist, p)) {
+    } else if (allowed(p)) {
       report.allowlisted.push(p);
     } else if (matchAny(state.touch, p)) {
       report.in_scope.push(p);
@@ -676,8 +1129,32 @@ function runAudit(taskIdArg) {
     }
   }
   report.verdict =
-    (report.forbidden.length || report.out_of_scope.length || report.commits_past_base.length || report.spec_modified)
+    (report.forbidden.length || report.out_of_scope.length || report.commits_past_base.length
+      || report.branch_changed || report.head_moved || report.spec_modified || report.main_config_changed)
       ? "violations" : "clean";
+  return report;
+}
+
+function runAudit(taskIdArg) {
+  if (!taskIdArg) { console.error("audit: --task <id> required"); process.exit(1); }
+  const refuse = (error) => {
+    console.log(JSON.stringify({ task: taskIdArg, verdict: "violations", error }));
+    process.exit(2);
+  };
+  if (!SAFE_ID.test(taskIdArg)) refuse(idError(taskIdArg));
+
+  let report;
+  try {
+    // Before any record is read: called from inside a detached tree, the
+    // record found would be the delegate's.
+    assertStillWorktree();
+    const state = readBaseline(taskIdArg);
+    if (!state) refuse(`no baseline state at ${statePathFor(taskIdArg)} — was this task dispatched through the gate?`);
+    enterBaselineRoot(state);
+    report = buildAuditReport(state, loadConfig(mainRepoRoot()));
+  } catch (err) {
+    refuse(String(err.message || err));
+  }
   console.log(JSON.stringify(report, null, 2));
   process.exit(report.verdict === "clean" ? 0 : 2);
 }
@@ -1039,8 +1516,8 @@ function clearEmptyShell(wtPath) {
 // copies. Line-ending-only differences are NOT staleness: an autocrlf
 // checkout legitimately differs from the main tree by CRLF, and copying
 // over it would dirty the worktree and block its clean removal. (The
-// gate and audit read config from the main tree regardless; the
-// worktree copy is a convenience snapshot for prose readers.)
+// gate and audit take their rules from the main tree's config, but they
+// also hash the worktree's copy, which must match the recorded config.)
 function syncIn(srcRel, destAbs) {
   fs.mkdirSync(path.dirname(destAbs), { recursive: true });
   const eol = (p) => fs.readFileSync(p, "utf8").replaceAll("\r\n", "\n");
@@ -1071,6 +1548,9 @@ function runWorktreeCreate(specPathArg, baseArg) {
   const spec = parseSpec(specBody(fs.readFileSync(specPath, "utf8")));
   if (!spec.taskId) wtFail("spec has no '**Task ID**:' entry in Meta");
   if (!SAFE_ID.test(spec.taskId)) wtFail(idError(spec.taskId));
+  if (isDeltaSpec(spec, specPath)) {
+    wtFail(`${specPath} is a delta spec — only the original spec starts a task`);
+  }
   const taskFile = spec.taskId;
   const branch = `lanes/${taskFile}`;
   const wtPath = `.lanes/worktrees/${taskFile}`;
@@ -1083,6 +1563,14 @@ function runWorktreeCreate(specPathArg, baseArg) {
   }
   ensureExcluded(root);
   const base_sha = resolveBase(baseArg);
+  // A new worktree starts the task over (fix-round design §7): its old
+  // baseline goes, unread, so a record that cannot be read goes too.
+  const statePath = statePathFor(spec.taskId);
+  try {
+    fs.rmSync(statePath, { force: true });
+  } catch (err) {
+    wtFail(`cannot delete the old baseline record ${statePath}: ${err.message}`);
+  }
   git("worktree", "add", wtPath, "-b", branch, base_sha);
   syncIn(specPath, path.join(wtPath, specPath));
   syncIn(path.join(".lanes", "config.json"), path.join(wtPath, ".lanes", "config.json"));

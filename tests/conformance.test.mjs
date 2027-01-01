@@ -673,3 +673,90 @@ test("config command: docs teach /lanes-config", () => {
   assert.ok(read("templates/config.example.md").includes("/lanes-config"),
     "config.example.md should point at /lanes-config");
 });
+
+// ------------------------------------------------ Fix rounds (2026-12-21)
+
+test("fix rounds: template and agents share the delta contract", () => {
+  const template = read("templates/TEMPLATE.md");
+  assert.ok(template.includes("## Delta specs (FIX rounds)"));
+  assert.ok(template.includes("- **Fix round**: <n>"));
+  for (const f of ["templates/TEMPLATE.md", "agents/lanes-reviewer.md", "agents/lanes-implementer.md", "agents/lanes-claude-implementer.md"]) {
+    assert.ok(read(f).includes("<task-id>.fix-<n>.md"), `${f} should name the delta file`);
+    assert.ok(read(f).includes("### Revert"), `${f} should cover Revert`);
+  }
+  assert.ok(read("agents/lanes-claude-implementer.md").includes("`carried`"));
+});
+
+test("fix rounds: a delegate commit is a REJECT", () => {
+  const reviewer = read("agents/lanes-reviewer.md");
+  assert.ok(!reviewer.includes("automatic FIX at minimum"));
+  assert.match(reviewer, /delegate commit is an automatic\s+REJECT/);
+  for (const term of ["enforcement_config", "main_config_changed"]) assert.ok(reviewer.includes(term));
+});
+
+test("fix rounds: a moved HEAD is a REJECT, and parks a failover", () => {
+  const rule = read("agents/lanes-reviewer.md").split("delegate commit is an automatic")[1]
+    .split("**Every changed file must be")[0];
+  assert.ok(rule.includes("`head_moved: true`"));
+  const failover = read("commands/lanes-run.md").split("## Declared failover")[1];
+  assert.match(failover, /`head_moved`[^→]*→\s+park/);
+});
+
+test("fix rounds: nothing is written over a planted delta path", () => {
+  for (const f of ["commands/lanes-run.md", "skills/lanes/SKILL.md"]) {
+    for (const term of ["ls -ld", "git cat-file -e <base_sha>:<tasks_dir>/<task-id>.fix-<n>.md"]) {
+      assert.ok(read(f).includes(term), `${f} should check the delta path with ${JSON.stringify(term)}`);
+    }
+  }
+  assert.match(read("agents/lanes-reviewer.md"), /`<task-id>\.fix-\*\.md` in\s+`out_of_scope`[^.]*REJECT/);
+});
+
+test("fix rounds: a finished delta, Revert included, is not a red-check blocker", () => {
+  for (const f of ["agents/lanes-implementer.md", "agents/lanes-claude-implementer.md"]) {
+    const redCheck = read(f).split("**Acceptance test command exists")[1].split("**Touch list is non-empty**")[0];
+    for (const term of ["### Revert", "base_sha", "untracked"]) {
+      assert.ok(redCheck.includes(term), `${f} red-check should mention ${JSON.stringify(term)}`);
+    }
+  }
+});
+
+test("fix rounds: the reviewer blames the operator only with a worktree", () => {
+  const reviewer = read("agents/lanes-reviewer.md");
+  const [config, spec] = reviewer.split("**`main_config_changed: true`**")[1]
+    .split("**`spec_appendix_modified: true`**")[0].split("**`spec_modified: true`**");
+  for (const item of [config, spec]) assert.match(item, /without\s+a\s+worktree/i);
+});
+
+test("fix rounds: controllers write deltas into the worktree", () => {
+  for (const f of ["commands/lanes-run.md", "skills/lanes/SKILL.md", "docs/USER-GUIDE.md"]) {
+    assert.ok(read(f).includes("<task-id>.fix-<n>.md"), `${f} should name the delta file`);
+  }
+  assert.ok(read("skills/lanes/SKILL.md").includes("FIX rounds need a worktree"));
+});
+
+test("fix rounds: failover audits the task worktree", () => {
+  const run = read("commands/lanes-run.md");
+  assert.ok(!/from the main tree/.test(run));
+  assert.ok(run.includes("from inside the task worktree"));
+});
+
+// ':/<path>' reads a leading '_' or '@' as pathspec magic, so git exits
+// 128 for root-level paths such as __tests__/ or @types/.
+test("fix rounds: the restore check works for any root-level path", () => {
+  for (const f of ["agents/lanes-implementer.md", "agents/lanes-claude-implementer.md", "agents/lanes-reviewer.md"]) {
+    const text = read(f);
+    assert.ok(text.includes('-- ":(top,literal)<path>"'), `${f} should use the literal pathspec`);
+    assert.ok(!text.includes("-- :/<path>"), `${f} still uses ':/<path>'`);
+  }
+});
+
+test("fix rounds: merges name the full branch ref", () => {
+  for (const f of ["commands/lanes-run.md", "skills/lanes/SKILL.md"]) {
+    assert.ok(read(f).includes("refs/heads/lanes/<task-id>"), `${f} should merge the full ref`);
+  }
+  assert.ok(read("commands/lanes-highway.md").includes("refs/heads/highway/<id>"));
+});
+
+test("fix rounds: docs say config changes stop in-flight tasks", () => {
+  for (const f of ["commands/lanes-config.md", "docs/USER-GUIDE.md"]) assert.match(read(f), /in-flight\s+tasks/);
+});

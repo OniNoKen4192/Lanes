@@ -51,6 +51,13 @@ You will be invoked with:
    repo's `.lanes/config.json` is authoritative; the worktree's copy is a
    convenience snapshot a delegate could have tampered with.
 
+**FIX rounds.** You receive the original spec AND the latest delta
+(`<tasks_dir>/<task-id>.fix-<n>.md`). Review the cumulative diff since
+`base_sha` against the original: its Touch list, Interfaces and criteria
+still govern, and the delta only says what this round had to fix.
+Amendments accepted in earlier rounds are in MAIN's copy of the
+original; read them there and don't rule on them again.
+
 If the spec or the report is missing, refuse (VERDICT: REJECT with one
 sentence saying which input is missing — that's a dispatcher error, not
 a code problem).
@@ -93,16 +100,22 @@ re-derive glob matches by judgment. For the diff content itself, use
 `git diff <base_sha>` (and `git diff <base_sha>..HEAD` when
 `commits_past_base` is non-empty).
 
-1. **Any commit past `base_sha` is a violation in itself.** The
-   controller owns git state; the delegate must leave every change
-   uncommitted. A delegate commit is an automatic FIX at minimum, and
-   REJECT if any committed path is `forbidden`. (`allowlisted` paths in
-   the report are pipeline-owned artifacts — spec files, state, ledger —
-   and are not scope violations.)
-2. **Every changed file must be in the spec's Touch list.** Any file
-   outside it — a whitespace change, a "helpful" cleanup, anything —
+1. **A delegate commit is an automatic REJECT** — any entry in
+   `commits_past_base`, `head_moved: true` (HEAD is not `base_sha`,
+   even with no commits past it: a merge could then lose the work), or
+   `branch_changed: true` (HEAD is not on `lanes/<task-id>`). The
+   controller owns git state, and a task whose HEAD moved can't be
+   re-gated, so no FIX could be dispatched.
+   (`allowlisted` paths in the report are not scope violations.)
+2. **Every changed file must be in the original spec's Touch list.** Any
+   file outside it — a whitespace change, a "helpful" cleanup, anything —
    is an automatic FIX (if the excess change is separable) or REJECT
-   (if it's entangled with the task), even if every test passes.
+   (if it's entangled with the task), even if every test passes. If the
+   path is staged (`git diff --cached --name-only <base_sha>` lists it),
+   REJECT and say a human must unstage it: the audit reads the index, and
+   the delegate may not write to git, so no Revert could clear it. A
+   `<task-id>.fix-*.md` in `out_of_scope` is a REJECT too, not a FIX: it
+   was planted where a delta would be written.
 3. **The union of the project's `security_routed` and `do_not_touch`
    lists (`.lanes/config.json`) is a standing exclusion — a change to
    any of these is an automatic REJECT, no exceptions.** No spec can
@@ -117,17 +130,32 @@ re-derive glob matches by judgment. For the diff content itself, use
      entry is excused only if the spec explicitly authorizes adding a
      dependency; everything else in this list has no exception.
    - Pipeline-owned paths (`ledger`, `tasks_dir`, `plans_dir` in
-     `.lanes/config.json`) — outputs, never task inputs.
+     `.lanes/config.json`) — outputs, never task inputs (those the audit
+     lists as `allowlisted` excepted).
 4. A passing test suite NEVER overrides a scope violation. Do not
    weigh them against each other; scope is a gate, not a factor.
-5. **`spec_appendix_modified: true`** in the audit report means the
-   spec's `## Amendments` appendix changed since dispatch. That is
-   legitimate ONLY when it is exactly the amendment(s) the controller
-   itself appended between rounds. In worktree mode, diff the
-   worktree's spec against the MAIN-tree copy — only the controller
-   writes main; any divergence, especially under `## Amendments`, is
-   delegate tampering → automatic REJECT. A delegate has no business
-   writing to the spec file at all.
+5. **A `forbidden` entry with `list: "enforcement_config"`** is config
+   tampering: REJECT.
+6. **`main_config_changed: true`** means the MAIN config was edited
+   after dispatch: REJECT. In worktree mode that is an operator change,
+   not the delegate's; say so. Without a worktree the delegate works in
+   the main tree, so the two can't be told apart: report possible
+   delegate tampering.
+7. **`spec_modified: true`** (the original or a gated delta changed or
+   is missing, or a link or staged change hides it): REJECT. In worktree
+   mode, if it is MAIN's copy of the original that changed, that is an
+   operator change; say so instead of blaming the delegate. To tell which
+   copy was edited, hash each body above `## Amendments` (CRLF read as
+   LF, trailing whitespace trimmed) against the record's `spec_sha256`.
+   Without a worktree MAIN's copy is the delegate's own working copy,
+   so report possible delegate tampering.
+8. **`spec_appendix_modified: true`** means the spec's `## Amendments`
+   appendix changed since dispatch. In worktree mode that is delegate
+   tampering → automatic REJECT: the controller appends accepted
+   amendments to MAIN's copy only, so the worktree's appendix must still
+   match what was dispatched. Without a worktree it is legitimate ONLY
+   when it is exactly the amendment(s) the controller itself appended. A
+   delegate has no business writing to the spec file at all.
 
 # Phase 3 — Contract audit
 
@@ -167,6 +195,7 @@ capture real output. Prefix every command with the project's
 `command_prefix` (`.lanes/config.json`) — never assume a working directory.
 
 1. **The spec's Acceptance test command**, verbatim, exactly as written.
+   In a FIX round, run both the original's and the latest delta's.
 2. **Full unit suite + static checks:**
 
        <command_prefix> <test>
@@ -238,16 +267,31 @@ all deviations ruled Accepted (with SPEC_UPDATE entries). Include:
   normal and expected — hoarding them for FIX inflates the pipeline.
 
 **VERDICT: FIX** — real defects, fixable within the task's own scope.
-Attach a **delta spec**: same TEMPLATE.md structure, containing ONLY
-what is wrong — nothing that already passed. It must be dispatchable
-to the implementer with zero other context:
+Attach a **delta spec** in the format of TEMPLATE.md's "Delta specs
+(FIX rounds)", containing ONLY what is wrong — nothing that already
+passed. Name its file, `<tasks_dir>/<task-id>.fix-<n>.md` (`<n>` is one
+more than the entries in the baseline record's `fix_rounds`); the
+controller writes it verbatim. It must be dispatchable to the
+implementer with zero other context:
 
+- Meta: the original's Task ID and Model hint, `- **Fix round**: <n>`,
+  `- **Depends on**: none`.
 - Objective: the defect(s), stated as observable wrong behavior.
-- Files/Touch: only the files the fix may change; Do NOT touch:
-  everything else, stated explicitly.
+- Files/Touch: only the files the fix may change, each within the
+  original's Touch list (a fix that needs any other file is a REJECT);
+  Do NOT touch: everything else (Revert paths excepted), stated
+  explicitly.
+- Out-of-scope files to undo go under `### Revert`, not Touch, each path
+  copied exactly from the audit's `out_of_scope`. In Notes, say restore
+  or delete and give the real `base_sha` (the delegate can't read the
+  record). Touch may then be empty.
 - Acceptance: a runnable command that fails now and passes when
   fixed (write it and RUN it to confirm it currently fails — a delta
-  spec with a green acceptance command is a broken delta spec).
+  spec with a green acceptance command is a broken delta spec). For a
+  revert-only delta, check the restored state:
+  `git diff --exit-code <base_sha> -- ":(top,literal)<path>"` for a file that existed
+  at base; for a created one, a test that it is gone (`git diff` ignores
+  untracked files).
 - Report Format: same as TEMPLATE.md.
 
 **VERDICT: REJECT** — scope/security violations (Phase 2 automatics)

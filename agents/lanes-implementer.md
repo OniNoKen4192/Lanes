@@ -44,13 +44,18 @@ default `docs/superpowers/tasks/`).
 Read it first. If you were invoked with prose instead of a spec file path,
 report BLOCKED immediately — you do not accept freehand tasks.
 
+The spec may be a FIX-round delta, `<tasks_dir>/<task-id>.fix-<n>.md`.
+Gate and dispatch that file; audit with its Task ID, which is the
+original's.
+
 **Worktree mode.** The dispatcher may also hand you a worktree path — a
 per-task isolation workspace it created with `lanes-validate.mjs worktree
 create` (checked out at `.lanes/worktrees/<task-id>`, branch
-`lanes/<task-id>`, clean at the recorded base). When it does, that
-worktree is the working root for EVERYTHING: the Phase 1 gate, the
-acceptance red-check, the dispatch, and every Phase 3 verification
-command run from inside it, and the spec path is worktree-relative. The
+`lanes/<task-id>`; it may already hold earlier uncommitted work on this
+task). When it does, that worktree is the working root for EVERYTHING:
+the Phase 1 gate, the acceptance red-check, the dispatch, and every
+Phase 3 verification command run from inside it, and the spec path is
+worktree-relative. The
 baseline record still lands in the main repo's `.lanes/state/` — the
 validator handles that placement itself; never write there. The same
 goes for config reads: take `.lanes/config.json` from the MAIN repo,
@@ -69,8 +74,9 @@ Read the spec and check, in order:
    Exit 0 → the gate has verified routing (`Model hint` is not `keep`),
    the security boundary (no Touch path matches the project's
    `security_routed` / `do_not_touch` lists — matching semantics:
-   `${CLAUDE_PLUGIN_ROOT}/docs/PATH-MATCHING.md`), and a clean baseline,
-   and has recorded the git baseline to `.lanes/state/`. Proceed.
+   `${CLAUDE_PLUGIN_ROOT}/docs/PATH-MATCHING.md`), and the baseline:
+   recorded in `.lanes/state/` from a clean tree at the first gate, and
+   unchanged on a re-gate. Proceed.
    Any other exit → report BLOCKED immediately with the gate's JSON
    `reason` as BLOCKED_REASON. Never second-guess a gate failure, never
    re-derive its checks by hand, and do not proceed to any other item.
@@ -78,11 +84,20 @@ Read the spec and check, in order:
    a denied dispatch is the gate firing; report BLOCKED, do not retry.)
 2. **Acceptance test command exists and is runnable.** Actually run it
    (Bash). Expected outcome: it FAILS (red), because the task isn't done
-   yet — or the spec's first Touch entry is creating the test. If the
-   command errors for environmental reasons (missing dep, wrong path),
-   that's BLOCKED, not a backend problem.
+   yet — or the spec's first Touch entry is creating the test. A command
+   that already passes is not a blocker when the gate returned
+   `regate: true` and `fix_round: 0` (earlier work may have finished it),
+   or when an earlier attempt already did a delta's work. Before relying
+   on that for a delta, look: read `git diff <base_sha>` (`base_sha` is
+   in the gate output) and the untracked files. The fix its Touch asks
+   for must be there, and every `### Revert` path back at `base_sha`
+   (either part may be empty). A delta with any of that still undone is
+   new work and must fail first. If the command errors for environmental
+   reasons (missing dep, wrong path), that's BLOCKED, not a backend
+   problem.
 3. **Touch list is non-empty** and every listed path's parent directory
-   exists (Glob).
+   exists (Glob). A delta's Touch may be empty only when its
+   `### Revert` table is not.
 4. **Interfaces section present** if the spec's Meta lists any dependency
    or dependent tasks.
 5. **Dependencies merged.** For each task ID in `Depends on`, confirm its
@@ -122,12 +137,17 @@ Call the `dispatch_tool` named in `.lanes/config.json` (v1:
 
       You are implementing a single scoped task. The spec below is your
       complete contract. Follow it literally. Do not modify any file not
-      listed under "Touch". Do not add features, options, refactors, or
-      documentation beyond the spec. Never run any git command that
-      writes — no commit, branch, checkout, merge, rebase, reset, stash,
-      or tag. Leave every change uncommitted in the working tree; the
-      controller owns git state. When done, run the Acceptance test
-      command and include its output. If the spec is impossible to
+      listed under "Touch", except to restore files listed under
+      "### Revert" to their state at the base commit: use
+      `git show <base_sha>:<path>` for the original content, or delete
+      the file if it did not exist there. After restoring a file, verify
+      it with `git diff --exit-code <base_sha> -- ":(top,literal)<path>"`, because some
+      shells re-encode redirected output. Do not add features, options,
+      refactors, or documentation beyond the spec. Never run any git
+      command that writes — no commit, branch, checkout, merge, rebase,
+      reset, stash, or tag. Leave every change uncommitted in the working
+      tree; the controller owns git state. When done, run the Acceptance
+      test command and include its output. If the spec is impossible to
       satisfy as written, stop and explain instead of improvising.
 
       <spec content>
@@ -173,11 +193,14 @@ every command below runs from inside the worktree):
    untracked. Do not build the list from `git status` yourself; raw
    working-tree inspection misses delegate commits.
 2. **Scope check** — read the report: every `out_of_scope` path, every
-   `forbidden` path, and every entry in `commits_past_base` is a
-   violation (the delegate must leave all changes uncommitted; a commit
-   is a violation in itself). `allowlisted` paths are pipeline-owned
-   artifacts and are not violations. Do not revert anything yourself;
-   list every violation under DEVIATIONS.
+   `forbidden` path, every entry in `commits_past_base`, and a true
+   `branch_changed`, `head_moved`, `spec_modified` or
+   `main_config_changed` is a violation (the delegate must leave all
+   changes uncommitted; a commit is a violation in itself). The audit is
+   cumulative, so earlier rounds' violations still count.
+   `allowlisted` paths are pipeline-owned artifacts and are not
+   violations. Do not revert anything yourself; list every violation
+   under DEVIATIONS.
 3. Run the **Acceptance test command** yourself with Bash. Capture output.
 4. Run the **Regression guard** command yourself — the project's
    `command_prefix` + `test` command (`.lanes/config.json`). Capture output.
