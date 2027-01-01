@@ -740,6 +740,16 @@ test("fix rounds: failover audits the task worktree", () => {
   assert.ok(run.includes("from inside the task worktree"));
 });
 
+// ':/<path>' reads a leading '_' or '@' as pathspec magic, so git exits
+// 128 for root-level paths such as __tests__/ or @types/.
+test("fix rounds: the restore check works for any root-level path", () => {
+  for (const f of ["agents/lanes-implementer.md", "agents/lanes-claude-implementer.md", "agents/lanes-reviewer.md"]) {
+    const text = read(f);
+    assert.ok(text.includes('-- ":(top,literal)<path>"'), `${f} should use the literal pathspec`);
+    assert.ok(!text.includes("-- :/<path>"), `${f} still uses ':/<path>'`);
+  }
+});
+
 test("fix rounds: merges name the full branch ref", () => {
   for (const f of ["commands/lanes-run.md", "skills/lanes/SKILL.md"]) {
     assert.ok(read(f).includes("refs/heads/lanes/<task-id>"), `${f} should merge the full ref`);

@@ -289,7 +289,7 @@ implementer with zero other context:
   fixed (write it and RUN it to confirm it currently fails — a delta
   spec with a green acceptance command is a broken delta spec). For a
   revert-only delta, check the restored state:
-  `git diff --exit-code <base_sha> -- :/<path>` for a file that existed
+  `git diff --exit-code <base_sha> -- ":(top,literal)<path>"` for a file that existed
   at base; for a created one, a test that it is gone (`git diff` ignores
   untracked files).
 - Report Format: same as TEMPLATE.md.

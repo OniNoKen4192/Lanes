@@ -141,7 +141,7 @@ Call the `dispatch_tool` named in `.lanes/config.json` (v1:
       "### Revert" to their state at the base commit: use
       `git show <base_sha>:<path>` for the original content, or delete
       the file if it did not exist there. After restoring a file, verify
-      it with `git diff --exit-code <base_sha> -- :/<path>`, because some
+      it with `git diff --exit-code <base_sha> -- ":(top,literal)<path>"`, because some
       shells re-encode redirected output. Do not add features, options,
       refactors, or documentation beyond the spec. Never run any git
       command that writes — no commit, branch, checkout, merge, rebase,
